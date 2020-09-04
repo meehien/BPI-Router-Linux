@@ -621,9 +621,9 @@ static void mtk_pcie_intr_handler(struct irq_desc *desc)
 	if (status & INTX_MASK) {
 		for_each_set_bit_from(bit, &status, PCI_NUM_INTX + INTX_SHIFT) {
 			/* Clear the INTx */
-			writel(1 << bit, port->base + PCIE_INT_STATUS);
 			generic_handle_domain_irq(port->irq_domain,
 						  bit - INTX_SHIFT);
+			writel(1 << bit, port->base + PCIE_INT_STATUS);
 		}
 	}
 
