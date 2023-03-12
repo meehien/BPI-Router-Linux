@@ -316,6 +316,39 @@ next:
 }
 
 static int
+mtk_wed_mcu_load_ilm(struct mtk_wed_wo *wo)
+{
+	struct mtk_wed_wo_memory_region *ilm_region;
+	struct resource res;
+	struct device_node *np;
+	int ret;
+
+	np = of_parse_phandle(wo->hw->node, "mediatek,wo-ilm", 0);
+	if (!np)
+		return 0;
+
+	ret = of_address_to_resource(np, 0, &res);
+	of_node_put(np);
+
+	if (ret < 0)
+		return ret;
+
+	ilm_region = &mem_region[MTK_WED_WO_REGION_ILM];
+	ilm_region->phy_addr = res.start;
+	ilm_region->size = resource_size(&res);
+	ilm_region->addr = devm_ioremap(wo->hw->dev, res.start,
+					resource_size(&res));
+
+	if (!IS_ERR(ilm_region->addr))
+		return 0;
+
+	ret = PTR_ERR(ilm_region->addr);
+	ilm_region->addr = NULL;
+
+	return ret;
+}
+
+static int
 mtk_wed_mcu_load_firmware(struct mtk_wed_wo *wo)
 {
 	const struct mtk_wed_fw_trailer *trailer;
@@ -324,12 +357,16 @@ mtk_wed_mcu_load_firmware(struct mtk_wed_wo *wo)
 	u32 val, boot_cr;
 	int ret, i;
 
+	mtk_wed_mcu_load_ilm(wo);
 	wo->boot_regmap = syscon_regmap_lookup_by_phandle(wo->hw->node,
 							  "mediatek,wo-cpuboot");
 
 	/* load firmware region metadata */
 	for (i = 0; i < ARRAY_SIZE(mem_region); i++) {
 		if (i == MTK_WED_WO_REGION_BOOT && !IS_ERR(wo->boot_regmap))
+			continue;
+
+		if (mem_region[i].addr)
 			continue;
 
 		ret = mtk_wed_get_reserved_memory_region(wo->hw, mem_region[i].name,
