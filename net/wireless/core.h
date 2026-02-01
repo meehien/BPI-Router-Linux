@@ -530,6 +530,8 @@ extern struct work_struct cfg80211_disconnect_work;
 void cfg80211_set_dfs_state(struct wiphy *wiphy,
 			    const struct cfg80211_chan_def *chandef,
 			    enum nl80211_dfs_state dfs_state);
+void cfg80211_set_dfs_concurrent(struct wiphy *wiphy,
+				 const struct cfg80211_chan_def *chandef);
 
 void cfg80211_set_cac_state(struct wiphy *wiphy,
 			    const struct cfg80211_chan_def *chandef,
