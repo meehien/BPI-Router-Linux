@@ -37,6 +37,14 @@ static int mt7996_poll_tx(struct napi_struct *napi, int budget)
 
 	dev = container_of(napi, struct mt7996_dev, mt76.tx_napi);
 
+	/* The cleanup reads the ring index straight from the card's BAR: not
+	 * once the PCIe error handler has marked the card removed.
+	 */
+	if (test_bit(MT76_REMOVED, &dev->mphy.state)) {
+		napi_complete_done(napi, 0);
+		return 0;
+	}
+
 	mt76_connac_tx_cleanup(&dev->mt76);
 	if (napi_complete_done(napi, 0))
 		mt7996_irq_enable(dev, MT_INT_TX_DONE_MCU);
