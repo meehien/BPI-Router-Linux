@@ -387,33 +387,55 @@ static u32 __mt7996_reg_remap_addr(struct mt7996_dev *dev, u32 addr)
 	return mt7996_reg_map_l2(dev, addr);
 }
 
+/* Once the PCIe error handler has marked the card removed, the link may be
+ * reset at any moment: an access then raises an SError on arm64, which is a
+ * panic. Reads return what a dead link returns, writes are dropped. Each
+ * accessor makes its check and its access inside one RCU read-side section:
+ * the error handler sets MT76_REMOVED and then waits in synchronize_rcu(), so
+ * no access that passed the check is still running when the link is reset,
+ * even one preempted between the two.
+ */
+static inline bool mt7996_mmio_gone(struct mt76_dev *mdev)
+{
+	return unlikely(test_bit(MT76_REMOVED, &mdev->phy.state));
+}
+
 void mt7996_memcpy_fromio(struct mt7996_dev *dev, void *buf, u32 offset,
 			  size_t len)
 {
 	u32 addr = __mt7996_reg_addr(dev, offset);
 
-	if (addr != INVALID_REG_ADDR) {
+	rcu_read_lock();
+	if (mt7996_mmio_gone(&dev->mt76)) {
+		memset(buf, 0xff, len);
+	} else if (addr != INVALID_REG_ADDR) {
 		memcpy_fromio(buf, dev->mt76.mmio.regs + addr, len);
-		return;
+	} else {
+		spin_lock_bh(&dev->reg_lock);
+		memcpy_fromio(buf, dev->mt76.mmio.regs +
+				   __mt7996_reg_remap_addr(dev, offset), len);
+		spin_unlock_bh(&dev->reg_lock);
 	}
-
-	spin_lock_bh(&dev->reg_lock);
-	memcpy_fromio(buf, dev->mt76.mmio.regs +
-			   __mt7996_reg_remap_addr(dev, offset), len);
-	spin_unlock_bh(&dev->reg_lock);
+	rcu_read_unlock();
 }
 
 static u32 mt7996_rr(struct mt76_dev *mdev, u32 offset)
 {
 	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
-	u32 addr = __mt7996_reg_addr(dev, offset), val;
+	u32 addr = __mt7996_reg_addr(dev, offset), val = ~0;
 
-	if (addr != INVALID_REG_ADDR)
-		return dev->bus_ops->rr(mdev, addr);
-
-	spin_lock_bh(&dev->reg_lock);
-	val = dev->bus_ops->rr(mdev, __mt7996_reg_remap_addr(dev, offset));
-	spin_unlock_bh(&dev->reg_lock);
+	rcu_read_lock();
+	if (mt7996_mmio_gone(mdev)) {
+		/* all-ones, as from a dead link */
+	} else if (addr != INVALID_REG_ADDR) {
+		val = dev->bus_ops->rr(mdev, addr);
+	} else {
+		spin_lock_bh(&dev->reg_lock);
+		val = dev->bus_ops->rr(mdev,
+				       __mt7996_reg_remap_addr(dev, offset));
+		spin_unlock_bh(&dev->reg_lock);
+	}
+	rcu_read_unlock();
 
 	return val;
 }
@@ -423,14 +445,18 @@ static void mt7996_wr(struct mt76_dev *mdev, u32 offset, u32 val)
 	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
 	u32 addr = __mt7996_reg_addr(dev, offset);
 
-	if (addr != INVALID_REG_ADDR) {
+	rcu_read_lock();
+	if (mt7996_mmio_gone(mdev)) {
+		/* dropped */
+	} else if (addr != INVALID_REG_ADDR) {
 		dev->bus_ops->wr(mdev, addr, val);
-		return;
+	} else {
+		spin_lock_bh(&dev->reg_lock);
+		dev->bus_ops->wr(mdev, __mt7996_reg_remap_addr(dev, offset),
+				 val);
+		spin_unlock_bh(&dev->reg_lock);
 	}
-
-	spin_lock_bh(&dev->reg_lock);
-	dev->bus_ops->wr(mdev, __mt7996_reg_remap_addr(dev, offset), val);
-	spin_unlock_bh(&dev->reg_lock);
+	rcu_read_unlock();
 }
 
 static u32 mt7996_rmw(struct mt76_dev *mdev, u32 offset, u32 mask, u32 val)
@@ -438,12 +464,19 @@ static u32 mt7996_rmw(struct mt76_dev *mdev, u32 offset, u32 mask, u32 val)
 	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
 	u32 addr = __mt7996_reg_addr(dev, offset);
 
-	if (addr != INVALID_REG_ADDR)
-		return dev->bus_ops->rmw(mdev, addr, mask, val);
-
-	spin_lock_bh(&dev->reg_lock);
-	val = dev->bus_ops->rmw(mdev, __mt7996_reg_remap_addr(dev, offset), mask, val);
-	spin_unlock_bh(&dev->reg_lock);
+	rcu_read_lock();
+	if (mt7996_mmio_gone(mdev)) {
+		val = ~0;
+	} else if (addr != INVALID_REG_ADDR) {
+		val = dev->bus_ops->rmw(mdev, addr, mask, val);
+	} else {
+		spin_lock_bh(&dev->reg_lock);
+		val = dev->bus_ops->rmw(mdev,
+					__mt7996_reg_remap_addr(dev, offset),
+					mask, val);
+		spin_unlock_bh(&dev->reg_lock);
+	}
+	rcu_read_unlock();
 
 	return val;
 }
@@ -745,6 +778,13 @@ static void mt7996_irq_tasklet(struct tasklet_struct *t)
 	struct mtk_wed_device *wed_hif2 = &dev->mt76.mmio.wed_hif2;
 	u32 i, intr, mask, intr1 = 0;
 
+	/* Card marked removed by the PCIe error handler: the NAPI contexts
+	 * below would read ring indices from it. Interrupts stay masked (the
+	 * handler did that); the full chip reset after a slot reset unmasks.
+	 */
+	if (mt7996_mmio_gone(&dev->mt76))
+		return;
+
 	if (dev->hif2 && mtk_wed_device_active(wed_hif2)) {
 		mtk_wed_device_irq_set_mask(wed_hif2, 0);
 		intr1 = mtk_wed_device_irq_get(wed_hif2,
@@ -823,6 +863,9 @@ irqreturn_t mt7996_irq_handler(int irq, void *dev_instance)
 
 	if (!test_bit(MT76_STATE_INITIALIZED, &dev->mphy.state))
 		return IRQ_NONE;
+
+	if (mt7996_mmio_gone(&dev->mt76))
+		return IRQ_HANDLED;
 
 	tasklet_schedule(&dev->mt76.irq_tasklet);
 
