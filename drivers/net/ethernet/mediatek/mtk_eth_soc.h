@@ -240,6 +240,48 @@
 #define MTK_LRO_L4_CTRL_PSH_EN		BIT(23)
 #define MTK_ADMA_MODE		BIT(15)
 #define MTK_LRO_MIN_RXD_SDL	(MTK_HW_LRO_SDL_REMAIN_ROOM << 16)
+/* LRO2_CTRL_DW3 31:16: must be >= the MAC receive limit (MT7988A manual) */
+#define MTK_LRO_MIN_RXD_SDL_MASK	GENMASK(31, 16)
+/* RINGn_CTRL_DW2 OP_MODE 7:6 and the two valid bits (NETSYS v3) */
+#define MTK_RING_OP_MODE_MASK		GENMASK(7, 6)
+#define MTK_RING_FORCED_PORT_MODE	(0x2 << 6)
+/* NETSYS v3 per-ring flow registers of a forced_port ring (MT7988A manual:
+ * RINGn_STP_DTP_DW, RINGn_DIP_DW0..3, RINGn_SIP_DW0..3, RINGn_CTRL_DW0)
+ */
+#define MTK_LRO_STP_DTP_CFG(reg_map, x)	(MTK_LRO_DIP_DW0_CFG(reg_map, x) - 0x4)
+#define MTK_LRO_SIP_DW0_CFG(reg_map, x)	(MTK_LRO_DIP_DW0_CFG(reg_map, x) + 0x10)
+#define MTK_LRO_CTRL_DW0_CFG(reg_map, x)	(MTK_LRO_CTRL_DW1_CFG(reg_map, x) - 0x4)
+/* NETSYS v3 LRO2_RINGn_STS (n = 1..4): the aggregate a ring holds open */
+#define MTK_LRO_RING_STS(reg_map, n)	((reg_map)->pdma.lro_ctrl_dw0 + 0x28 + \
+					 4 * ((n) - 1))
+#define MTK_LRO_RING_STS_AGG_CNT_ZERO	BIT(8)
+/* how long mtk_lro_catch_up waits for an aggregate to be written */
+#define MTK_HW_LRO_CATCH_US		20
+#define MTK_LRO_WHY_PASS		1
+#define MTK_LRO_WHY_IDLE		2
+#define MTK_LRO_WHY_PEEK		3
+#define MTK_LRO_WHY_IN_ORDER		4
+#define MTK_LRO_WHY_LATE		5
+/* bytes of an LRO buffer read for the sequence number: 2 bytes of the RX
+ * offset, the Ethernet header, 4 VLAN tags, a 60 byte IPv4 header and the
+ * first 8 bytes of TCP
+ */
+#define MTK_HW_LRO_PEEK_LEN		(NET_IP_ALIGN + ETH_HLEN + \
+					 MTK_LRO_VLAN_DEPTH * VLAN_HLEN + 60 + 8)
+#define MTK_LRO_FRCP_IPV4_EN		BIT(1)
+#define MTK_LRO_RING_VLAN_MASK		GENMASK(21, 0)
+/* forced_port ring: the VLAN IDs of up to four tags, outermost first (L0),
+ * in RINGn_CTRL_DW0 (L0, L1, low bits of L2) and RINGn_CTRL_DW1 (high bits
+ * of L2, L3), each with its valid bit in DW1 (VLAN_VLD_L3..L0, 21:18)
+ */
+#define MTK_LRO_VLAN_DEPTH		4
+#define MTK_LRO_RING_VID_L0		GENMASK(13, 2)
+#define MTK_LRO_RING_VID_L1		GENMASK(25, 14)
+#define MTK_LRO_RING_VID_L2_L		GENMASK(31, 26)
+#define MTK_LRO_RING_VID_L2_H		GENMASK(5, 0)
+#define MTK_LRO_RING_VID_L3		GENMASK(17, 6)
+#define MTK_LRO_RING_VLAN_VLD(i)	BIT(18 + (i))
+#define MTK_LRO_RING_RELINQUISH_V3(n)	BIT(23 + (n))
 
 #define MTK_CTRL_DW0_SDL_OFFSET	(3)
 
@@ -1205,6 +1247,25 @@ struct mtk_napi {
 	struct napi_struct	napi;
 	struct mtk_eth		*eth;
 	struct mtk_rx_ring	*rx_ring;
+	/* NETSYS v3: the LRO rings (bit k: ring 4 + k) paired with rx_ring,
+	 * which interrupt on its line and are polled by this NAPI after
+	 * rx_ring (mtk_napi_rx, mtk_lro_pair_set)
+	 */
+	u32			lro_set;
+	/* LRO rings (bit k) held at a gap of their flow in this poll
+	 * (mtk_lro_gap_ahead), and those whose next superframe goes up
+	 * without the check (mtk_lro_catch_up)
+	 */
+	u32			lro_gap;
+	u32			lro_pass;
+	/* a segment of the flow of LRO ring held_k, [held_seq, held_end),
+	 * kept for the next poll as the superframes before it did not fit
+	 * into the budget (mtk_lro_held_flush)
+	 */
+	struct sk_buff		*held_skb;
+	int			held_k;
+	u32			held_seq;
+	u32			held_end;
 	/* Net DIM RX samples, one writer per ring (see mtk_dim_rx_sample) */
 	u32			rx_events;
 	u32			rx_packets;
@@ -1713,6 +1774,111 @@ struct mtk_eth {
 	/* hardware TX queues, from QDMA_INFO on NETSYS v3 */
 	int				qdma_queues;
 
+	/* NETSYS v3 LRO: one exact TCP flow per forced_port ring */
+	struct mtk_lro_flow {
+		__be32		sip, dip;	/* peer, local */
+		__be16		sport, dport;	/* peer, local */
+		int		mac;
+		bool		used, armed;
+		/* paused after a dropped frame until the sequence
+		 * number hold (if hold_set) comes in on a normal ring
+		 */
+		bool		paused, hold_set;
+		u32		hold;
+		/* the flow of the dropped frame a pause waits for */
+		__be32		h_sip, h_dip;
+		__be16		h_sport, h_dport;
+		/* lro-engine: the local address of this ring (0: none) */
+		__be32		edip;
+		/* VLAN IDs of the flow's 802.1Q/802.1ad tags, outermost
+		 * first; nvid 0: untagged
+		 */
+		u16		vid[MTK_LRO_VLAN_DEPTH];
+		u8		nvid;
+		/* the sequence number after the last superframe the ring
+		 * delivered (mtk_lro_rcv_mark)
+		 */
+		u32		rcv_end;
+		bool		rcv_valid;
+		/* the sequence number after the last byte of the flow that
+		 * went up, from either ring (mtk_lro_deliv_mark)
+		 */
+		u32		deliv_end;
+		bool		deliv_valid;
+		/* the ring holds a superframe since gap_t (ns) for the
+		 * bytes before it, at deliv_end gap_end
+		 */
+		bool		gap_valid;
+		u32		gap_end;
+		u64		gap_t;
+		/* for the debug line of mtk_lro_deliv_mark: why the gap
+		 * check let the last superframe through (MTK_LRO_WHY_*), and
+		 * the sequence number it read
+		 */
+		u8		why;
+		u32		peek;
+		/* a wait in mtk_lro_catch_up timed out at deliv_end
+		 * catch_end
+		 */
+		bool		catch_off;
+		u32		catch_end;
+		/* left the ring, which still delivers what it merged before
+		 * (__mtk_lro_flow_retire)
+		 */
+		bool		draining;
+		/* chosen by the driver (lro-auto), not an ethtool rule;
+		 * last: jiffies of the last superframe or segment of the
+		 * flow (mtk_lro_ring_idle); sf_mark: the
+		 * ring's superframe count at the last candidate event
+		 */
+		bool		auto_sel;
+		unsigned long	last;
+		u64		sf_mark;
+	}				lro_flow[4];
+	int				lro_auto;	/* ports with lro-auto */
+	int				lro_engine;	/* ports with lro-engine */
+	bool				lro_engine_on;	/* rings in auto_learn */
+	struct notifier_block		lro_inet_nb;
+	/* lro-auto: flows put on a ring, flows refused (ECN-capable or
+	 * no established local socket), candidates with every ring busy
+	 */
+	u64				lro_auto_add, lro_auto_skip;
+	u64				lro_auto_full;
+	/* rings handed on by the driver's flows (end, or quiet) */
+	u64				lro_auto_retire;
+	int				lro_draining;	/* rings draining */
+	/* the normal ring whose NAPI polls LRO ring k, -1 for none */
+	s8				lro_pair[4];
+	spinlock_t			lro_lock;	/* ring arm state */
+	int				lro_armed;
+	int				lro_paused;
+	u64				lro_super[4];	/* superframes per ring */
+	u64				lro_segs[4];	/* segments in them */
+	u64				lro_split;	/* armed flow on a normal ring */
+	u64				lro_split_other; /* not on its pair */
+	/* segments that waited for the paired ring's aggregate, and those
+	 * that went up when it did not come within MTK_HW_LRO_CATCH_US
+	 */
+	u64				lro_catch_up;
+	u64				lro_catch_late;
+	/* segments of a flow on an LRO ring that went up with bytes before
+	 * them missing, from the normal ring and from the LRO ring, and the
+	 * segments that could not wait for want of NAPI budget
+	 */
+	u64				lro_ooo_split;
+	u64				lro_ooo_lro;
+	u64				lro_catch_budget;
+	u64				lro_catch_held;	/* held for the next poll */
+	/* superframes held for the bytes before them, and those that went
+	 * up when the bytes did not come in time; segments whose missing
+	 * bytes were not next on the LRO ring
+	 */
+	u64				lro_gap_held;
+	u64				lro_gap_late;
+	u64				lro_gap_elsewhere;
+	u64				lro_fixed[4];	/* IPv4 length repaired */
+	u64				lro_dropped[4];	/* bad header, dropped */
+
 	/* the FE drop counters clear on read: running totals */
 	spinlock_t			fe_drop_lock;
 	u64				fe_drop[MTK_FE_DROP_NUM];
@@ -1784,6 +1950,9 @@ struct mtk_mac {
 	struct mtk_hw_stats		*hw_stats;
 	u32				hwlro_ip[MTK_MAX_LRO_IP_CNT];
 	int				hwlro_ip_cnt;
+	bool				hwlro_force;
+	bool				lro_auto;	/* lro-auto flag */
+	bool				lro_engine;	/* lro-engine flag */
 	unsigned int			syscfg0;
 	struct notifier_block		device_notifier;
 };

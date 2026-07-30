@@ -2149,6 +2149,63 @@ static int hw_lro_stats_read_v2(struct seq_file *seq, void *v)
 	return 0;
 }
 
+static void hw_lro_flows_show(struct seq_file *seq, struct mtk_eth *eth)
+{
+	int i;
+
+	seq_puts(seq, "\nforced_port flows (always counted):\n");
+	for (i = 0; i < ARRAY_SIZE(eth->lro_flow); i++) {
+		const struct mtk_lro_flow *f = &eth->lro_flow[i];
+
+		seq_printf(seq, "ring %d: %s %pI4:%u -> %pI4:%u, superframes %llu, segments %llu, length repaired %llu, dropped %llu\n",
+			   i + 4, !f->used ? "free" : f->auto_sel ?
+			   (f->armed ? "auto armed" : f->paused ? "auto paused" :
+			    f->draining ? "auto draining" : "auto") :
+			   f->armed ? "armed" : f->paused ? "paused" : "stored",
+			   &f->sip, ntohs(f->sport), &f->dip, ntohs(f->dport),
+			   eth->lro_super[i], eth->lro_segs[i],
+			   eth->lro_fixed[i], eth->lro_dropped[i]);
+	}
+	seq_printf(seq, "split (armed flow on a normal ring): %llu, not on the ring paired with its LRO ring: %llu, aggregate taken first: %llu, not in time: %llu\n",
+		   eth->lro_split, eth->lro_split_other, eth->lro_catch_up,
+		   eth->lro_catch_late);
+	seq_printf(seq, "out of order: from a normal ring %llu, from an LRO ring %llu; no budget to wait %llu, held for the next poll %llu\n",
+		   eth->lro_ooo_split, eth->lro_ooo_lro, eth->lro_catch_budget,
+		   eth->lro_catch_held);
+	seq_printf(seq, "superframes held for the bytes before them: %llu, not in time: %llu; bytes missing before a segment not next on the LRO ring: %llu\n",
+		   eth->lro_gap_held, eth->lro_gap_late,
+		   eth->lro_gap_elsewhere);
+	seq_printf(seq, "lro-auto ports %d, lro-engine ports %d (rings %s): flows / addresses put on a ring %llu, refused (ECN-capable or not local) %llu, every ring busy %llu, rings handed on %llu\n",
+		   eth->lro_auto, eth->lro_engine,
+		   eth->lro_engine_on ? "auto_learn" : "forced_port",
+		   eth->lro_auto_add, eth->lro_auto_skip, eth->lro_auto_full,
+		   eth->lro_auto_retire);
+	for (i = 0; eth->lro_engine_on && i < ARRAY_SIZE(eth->lro_flow); i++)
+		seq_printf(seq, "ring %d: engine %s, address %pI4\n", i + 4,
+			   eth->lro_flow[i].armed ? "armed" :
+			   eth->lro_flow[i].paused ? "paused" : "off",
+			   &eth->lro_flow[i].edip);
+	for (i = 1; i <= 4; i++) {
+		const struct mtk_reg_map *r = eth->soc->reg_map;
+
+		seq_printf(seq, "ring %d regs: sip %08x dip %08x stp_dtp %08x ctrl %08x %08x %08x %08x\n",
+			   i + 3, mtk_r32(eth, MTK_LRO_SIP_DW0_CFG(r, i)),
+			   mtk_r32(eth, MTK_LRO_DIP_DW0_CFG(r, i)),
+			   mtk_r32(eth, MTK_LRO_STP_DTP_CFG(r, i)),
+			   mtk_r32(eth, MTK_LRO_CTRL_DW0_CFG(r, i)),
+			   mtk_r32(eth, MTK_LRO_CTRL_DW1_CFG(r, i)),
+			   mtk_r32(eth, MTK_LRO_CTRL_DW2_CFG(r, i)),
+			   mtk_r32(eth, MTK_LRO_CTRL_DW3_CFG(r, i)));
+	}
+	seq_printf(seq, "lro dw0 %08x dw3 %08x ring sts %08x %08x %08x %08x\n",
+		   mtk_r32(eth, MTK_PDMA_LRO_CTRL_DW0(eth->soc->reg_map)),
+		   mtk_r32(eth, MTK_PDMA_LRO_CTRL_DW3(eth->soc->reg_map)),
+		   mtk_r32(eth, eth->soc->reg_map->pdma.lro_ctrl_dw0 + 0x28),
+		   mtk_r32(eth, eth->soc->reg_map->pdma.lro_ctrl_dw0 + 0x2c),
+		   mtk_r32(eth, eth->soc->reg_map->pdma.lro_ctrl_dw0 + 0x30),
+		   mtk_r32(eth, eth->soc->reg_map->pdma.lro_ctrl_dw0 + 0x34));
+}
+
 static int hw_lro_stats_read_wrapper(struct seq_file *seq, void *v)
 {
 	struct mtk_eth *eth = g_eth;
@@ -2157,6 +2214,8 @@ static int hw_lro_stats_read_wrapper(struct seq_file *seq, void *v)
 		hw_lro_stats_read_v2(seq, v);
 	else
 		hw_lro_stats_read_v1(seq, v);
+	if (mtk_is_netsys_v3_or_greater(eth))
+		hw_lro_flows_show(seq, eth);
 
 	return 0;
 }
@@ -2277,7 +2336,7 @@ static ssize_t hw_lro_auto_tlb_write(struct file *file, const char __user *buffe
 	if (p_token)
 		ret = kstrtol(p_token, 10, &y);
 
-	if (lro_dbg_func[x] && (ARRAY_SIZE(lro_dbg_func) > x))
+	if (x >= 0 && x < ARRAY_SIZE(lro_dbg_func) && lro_dbg_func[x])
 		(*lro_dbg_func[x]) (y);
 
 	return count;
