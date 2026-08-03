@@ -27,6 +27,8 @@
 #define MTK_DSA_PORT_MASK	GENMASK(2, 0)
 
 #define MTK_QDMA_NUM_QUEUES	16
+/* QDMA queues 0..2 are reserved; DSA user port N uses queue N + 3 */
+#define MTK_QDMA_DSA_QUEUE_BASE	3
 #define MTK_QDMA_PAGE_SIZE	2048
 #define MTK_MAX_RX_LENGTH	1536
 #define MTK_MAX_RX_LENGTH_UNIT	1024
