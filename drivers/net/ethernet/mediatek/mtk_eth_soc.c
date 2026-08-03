@@ -4154,13 +4154,21 @@ found:
 		return NOTIFY_DONE;
 
 	dp = dsa_port_from_netdev(dev);
-	if (dp->index >= MTK_QDMA_NUM_QUEUES)
+
+	/* DSA user port N is programmed into QDMA queue
+	 * N + MTK_QDMA_DSA_QUEUE_BASE below, so the highest port this can
+	 * describe is MTK_QDMA_NUM_QUEUES - MTK_QDMA_DSA_QUEUE_BASE - 1.
+	 * Bounding dp->index on its own lets ports above that write past the
+	 * end of the queue scheduler array.
+	 */
+	if (dp->index + MTK_QDMA_DSA_QUEUE_BASE >= MTK_QDMA_NUM_QUEUES)
 		return NOTIFY_DONE;
 
 	if (mac->speed > 0 && mac->speed <= s.base.speed)
 		s.base.speed = 0;
 
-	mtk_set_queue_speed(eth, dp->index + 3, s.base.speed);
+	mtk_set_queue_speed(eth, dp->index + MTK_QDMA_DSA_QUEUE_BASE,
+			    s.base.speed);
 
 	return NOTIFY_DONE;
 }
