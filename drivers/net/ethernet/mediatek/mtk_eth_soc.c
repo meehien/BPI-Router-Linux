@@ -1567,9 +1567,11 @@ static int mtk_init_fq_dma(struct mtk_eth *eth)
 
 			txd = eth->scratch_ring + (j * MTK_FQ_DMA_LENGTH + i) * soc->tx.desc_size;
 			txd->txd1 = dma_addr + i * MTK_QDMA_PAGE_SIZE;
-			if (j * MTK_FQ_DMA_LENGTH + i < cnt)
+			if (j * MTK_FQ_DMA_LENGTH + i < cnt - 1)
 				txd->txd2 = eth->phy_scratch_ring +
 					    (j * MTK_FQ_DMA_LENGTH + i + 1) * soc->tx.desc_size;
+			else
+				txd->txd2 = 0;
 
 			txd->txd3 = TX_DMA_PLEN0(MTK_QDMA_PAGE_SIZE);
 			if (MTK_HAS_CAPS(soc->caps, MTK_36BIT_DMA))
