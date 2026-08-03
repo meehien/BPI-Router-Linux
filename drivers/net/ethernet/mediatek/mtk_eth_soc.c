@@ -40,6 +40,11 @@ static int mtk_msg_level = -1;
 module_param_named(msg_level, mtk_msg_level, int, 0);
 MODULE_PARM_DESC(msg_level, "Message level (-1=defaults,0=none,...,16=all)");
 
+static bool qtx_sch_guard = true;
+module_param(qtx_sch_guard, bool, 0644);
+MODULE_PARM_DESC(qtx_sch_guard,
+		 "Bounds-check the DSA port to QDMA queue mapping (default 1)");
+
 #define MTK_ETHTOOL_STAT(x) { #x, \
 			      offsetof(struct mtk_hw_stats, x) / sizeof(u64) }
 
@@ -4154,13 +4159,25 @@ found:
 		return NOTIFY_DONE;
 
 	dp = dsa_port_from_netdev(dev);
-	if (dp->index >= MTK_QDMA_NUM_QUEUES)
+
+	/* DSA user port N is programmed into QDMA queue
+	 * N + MTK_QDMA_DSA_QUEUE_BASE below, so the highest port this can
+	 * describe is MTK_QDMA_NUM_QUEUES - MTK_QDMA_DSA_QUEUE_BASE - 1.
+	 * Bounding dp->index on its own lets ports above that write past the
+	 * end of the queue scheduler array.
+	 */
+	if (qtx_sch_guard) {
+		if (dp->index + MTK_QDMA_DSA_QUEUE_BASE >= MTK_QDMA_NUM_QUEUES)
+			return NOTIFY_DONE;
+	} else if (dp->index >= MTK_QDMA_NUM_QUEUES) {
 		return NOTIFY_DONE;
+	}
 
 	if (mac->speed > 0 && mac->speed <= s.base.speed)
 		s.base.speed = 0;
 
-	mtk_set_queue_speed(eth, dp->index + 3, s.base.speed);
+	mtk_set_queue_speed(eth, dp->index + MTK_QDMA_DSA_QUEUE_BASE,
+			    s.base.speed);
 
 	return NOTIFY_DONE;
 }
