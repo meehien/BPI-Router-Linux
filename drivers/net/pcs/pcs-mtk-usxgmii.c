@@ -336,10 +336,21 @@ static void mtk_usxgmii_pcs_get_state(struct phylink_pcs *pcs,
 	state->link = FIELD_GET(RG_PCS_RX_LINK_STATUS,
 				mtk_r32(mpcs, RG_PCS_RX_STATUS0));
 
-	/* Continuously repeat re-configuration sequence until link comes up */
+	/* Continuously repeat re-configuration sequence until link comes up.
+	 *
+	 * Re-apply the interface the lane was configured for, not the one
+	 * in the link state being polled.  With in-band status the polled
+	 * interface can differ from the configured one while the link is
+	 * down, and reconfiguring on it programs the SerDes for the wrong
+	 * mode - a different TX driver word at 0x3048 and different RX
+	 * equalizer seeds at 0x3050/0x3054.  Nothing restores them
+	 * afterwards, so the lane carries the wrong analog setup for the
+	 * whole session.  neg_mode is already taken from the cached
+	 * configuration here; the interface must come from the same place.
+	 */
 	if (!state->link) {
 		mtk_usxgmii_pcs_config(pcs, mpcs->neg_mode,
-				       state->interface, NULL, false);
+				       mpcs->interface, NULL, false);
 		return;
 	}
 
