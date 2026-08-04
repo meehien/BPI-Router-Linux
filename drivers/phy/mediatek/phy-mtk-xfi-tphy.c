@@ -77,12 +77,23 @@ bool mtk_xfi_tphy_valid_ctle(struct phy *phy);
 bool mtk_xfi_tphy_valid_ctle(struct phy *phy)
 {
 	struct mtk_xfi_tphy *xfi_tphy = phy_get_drvdata(phy);
-	unsigned int val, ctle;
+	unsigned int val, ctle, sav00, sav10;
+
+	/* Selecting the debug mux overwrites two DIG_GLB configuration
+	 * registers.  Save them and put them back once the value has been
+	 * sampled, so that observing the equalizer does not leave the lane
+	 * in a different state than it was configured for.
+	 */
+	sav00 = readl(xfi_tphy->base + 0x00);
+	sav10 = readl(xfi_tphy->base + 0x10);
 
 	writel(0x00000404, xfi_tphy->base + 0x00);
 	writel(0x00d600d5, xfi_tphy->base + 0x10);
 
 	val = readl(xfi_tphy->base + 0xd0);
+
+	writel(sav10, xfi_tphy->base + 0x10);
+	writel(sav00, xfi_tphy->base + 0x00);
 
 	ctle = FIELD_GET(GENMASK(12, 8), val);
 	if (ctle > 10)
