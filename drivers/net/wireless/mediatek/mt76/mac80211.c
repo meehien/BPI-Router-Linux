@@ -232,8 +232,16 @@ static int mt76_led_init(struct mt76_phy *phy)
 		of_node_put(np);
 	}
 
-	snprintf(phy->leds.name, sizeof(phy->leds.name), "mt76-%s",
-		 wiphy_name(hw->wiphy));
+	/* Under single-wiphy MLO every band shares one wiphy, so the wiphy
+	 * name alone is not unique. Suffix the secondary bands with their
+	 * band index; the primary keeps the historical name.
+	 */
+	if (phy == &dev->phy)
+		snprintf(phy->leds.name, sizeof(phy->leds.name), "mt76-%s",
+			 wiphy_name(hw->wiphy));
+	else
+		snprintf(phy->leds.name, sizeof(phy->leds.name), "mt76-%s-%u",
+			 wiphy_name(hw->wiphy), phy->band_idx);
 
 	phy->leds.cdev.name = phy->leds.name;
 	/* The throughput trigger is created once per ieee80211_hw. Under
