@@ -11,6 +11,7 @@
  * of their settings.
  */
 #include <linux/i2c.h>
+#include <linux/jiffies.h>
 #include <linux/mdio/mdio-i2c.h>
 #include <linux/phy.h>
 #include <linux/sfp.h>
@@ -30,10 +31,33 @@ static unsigned int i2c_mii_phy_addr(int phy_id)
 	return phy_id + 0x40;
 }
 
+/* Per-bus private data. The bus is created per module insertion and
+ * destroyed on removal, so any state here starts fresh with each
+ * module.
+ */
+struct mdio_i2c {
+	struct i2c_adapter *i2c;
+	/* RollBall only: whether the module's mailbox has completed at
+	 * least one command since the bus was created. Before that,
+	 * command re-issue on a completion timeout is pointless (the
+	 * module MCU is still booting, or does not implement the
+	 * protocol at all) and only multiplies the time a probe
+	 * attempt spends against a deaf mailbox.
+	 */
+	bool rollball_open;
+};
+
+static struct i2c_adapter *mdio_i2c_adapter(struct mii_bus *bus)
+{
+	struct mdio_i2c *mi = bus->priv;
+
+	return mi->i2c;
+}
+
 static int i2c_mii_read_default_c45(struct mii_bus *bus, int phy_id, int devad,
 				    int reg)
 {
-	struct i2c_adapter *i2c = bus->priv;
+	struct i2c_adapter *i2c = mdio_i2c_adapter(bus);
 	struct i2c_msg msgs[2];
 	u8 addr[3], data[2], *p;
 	int bus_addr, ret;
@@ -68,7 +92,7 @@ static int i2c_mii_read_default_c45(struct mii_bus *bus, int phy_id, int devad,
 static int i2c_mii_write_default_c45(struct mii_bus *bus, int phy_id,
 				     int devad, int reg, u16 val)
 {
-	struct i2c_adapter *i2c = bus->priv;
+	struct i2c_adapter *i2c = mdio_i2c_adapter(bus);
 	struct i2c_msg msg;
 	int ret;
 	u8 data[5], *p;
@@ -109,7 +133,7 @@ static int i2c_mii_write_default_c22(struct mii_bus *bus, int phy_id, int reg,
 static int smbus_byte_mii_read_default_c22(struct mii_bus *bus, int phy_id,
 					   int reg)
 {
-	struct i2c_adapter *i2c = bus->priv;
+	struct i2c_adapter *i2c = mdio_i2c_adapter(bus);
 	union i2c_smbus_data smbus_data;
 	int val = 0, ret;
 
@@ -144,7 +168,7 @@ unlock:
 static int smbus_byte_mii_write_default_c22(struct mii_bus *bus, int phy_id,
 					    int reg, u16 val)
 {
-	struct i2c_adapter *i2c = bus->priv;
+	struct i2c_adapter *i2c = mdio_i2c_adapter(bus);
 	union i2c_smbus_data smbus_data;
 	int ret;
 
@@ -194,6 +218,26 @@ unlock:
 #define ROLLBALL_CMD_WRITE		0x01
 #define ROLLBALL_CMD_READ		0x02
 #define ROLLBALL_CMD_DONE		0x04
+
+/* Wall-clock budget for i2c_rollball_mii_poll(): generous enough to
+ * ride out the module's post-insertion wake window, during which the
+ * mailbox can stall for hundreds of ms.
+ */
+#define ROLLBALL_POLL_TIMEOUT_MS	1000
+
+/* Completion-poll backoff: first sleep is short so modules that answer
+ * in a couple of ms return promptly; the interval then doubles up to
+ * the cap so modules that take tens of ms per command are not hammered
+ * with status reads (each poll iteration costs four I2C transactions
+ * for the page save/set/read/restore dance).
+ */
+#define ROLLBALL_POLL_SLEEP_MIN_US	2000
+#define ROLLBALL_POLL_SLEEP_MAX_US	32000
+
+/* Number of times a command is re-issued if the module does not
+ * signal ROLLBALL_CMD_DONE within the polling budget.
+ */
+#define ROLLBALL_CMD_RETRIES		3
 
 #define SFP_PAGE_ROLLBALL_MDIO		3
 
@@ -295,10 +339,13 @@ unlock:
 static int i2c_rollball_mii_poll(struct mii_bus *bus, int bus_addr, u8 *buf,
 				 size_t len)
 {
-	struct i2c_adapter *i2c = bus->priv;
+	struct mdio_i2c *mi = bus->priv;
+	struct i2c_adapter *i2c = mi->i2c;
 	struct i2c_msg msgs[2];
 	u8 cmd_addr, tmp, *res;
-	int i, ret;
+	unsigned long deadline;
+	unsigned long sleep_us;
+	int ret;
 
 	cmd_addr = ROLLBALL_CMD_ADDR;
 
@@ -315,20 +362,35 @@ static int i2c_rollball_mii_poll(struct mii_bus *bus, int bus_addr, u8 *buf,
 	msgs[1].len = len;
 	msgs[1].buf = res;
 
-	/* By experiment it takes up to 70 ms to access a register for these
-	 * SFPs. Sleep 20ms between iterations and try 10 times.
+	/* Some of these SFPs answer within a couple of ms once running,
+	 * others take tens of ms per command, and any of them can stall
+	 * for hundreds of ms while the module is still waking after
+	 * insertion. Poll with exponential backoff: the first iteration
+	 * sleeps only a couple of ms so a fast module returns promptly
+	 * instead of paying a fixed 20 ms per register access, while the
+	 * backoff keeps the number of status-poll I2C transactions for a
+	 * slow module close to the fixed-interval scheme's. The whole
+	 * loop is bounded by a generous wall-clock budget for the wake
+	 * window. Sleep as TASK_IDLE (usleep_range_idle): the CPU is free
+	 * while we wait, so the poll must not inflate the load average.
 	 */
-	i = 10;
+	deadline = jiffies + msecs_to_jiffies(ROLLBALL_POLL_TIMEOUT_MS);
+	sleep_us = ROLLBALL_POLL_SLEEP_MIN_US;
 	do {
-		msleep(20);
+		usleep_range_idle(sleep_us, sleep_us * 2);
 
 		ret = i2c_transfer_rollball(i2c, msgs, ARRAY_SIZE(msgs));
 		if (ret)
 			return ret;
 
-		if (*res == ROLLBALL_CMD_DONE)
+		if (*res == ROLLBALL_CMD_DONE) {
+			mi->rollball_open = true;
 			return 0;
-	} while (i-- > 0);
+		}
+
+		sleep_us = min_t(unsigned long, sleep_us * 2,
+				 ROLLBALL_POLL_SLEEP_MAX_US);
+	} while (time_before(jiffies, deadline));
 
 	dev_dbg(&bus->dev, "poll timed out\n");
 
@@ -338,7 +400,7 @@ static int i2c_rollball_mii_poll(struct mii_bus *bus, int bus_addr, u8 *buf,
 static int i2c_rollball_mii_cmd(struct mii_bus *bus, int bus_addr, u8 cmd,
 				u8 *data, size_t len)
 {
-	struct i2c_adapter *i2c = bus->priv;
+	struct i2c_adapter *i2c = mdio_i2c_adapter(bus);
 	struct i2c_msg msgs[2];
 	u8 cmdbuf[2];
 
@@ -361,8 +423,9 @@ static int i2c_rollball_mii_cmd(struct mii_bus *bus, int bus_addr, u8 cmd,
 static int i2c_mii_read_rollball(struct mii_bus *bus, int phy_id, int devad,
 				 int reg)
 {
+	struct mdio_i2c *mi = bus->priv;
 	u8 buf[4], res[6];
-	int bus_addr, ret;
+	int bus_addr, ret, retries, i;
 	u16 val;
 
 	bus_addr = i2c_mii_phy_addr(phy_id);
@@ -374,12 +437,33 @@ static int i2c_mii_read_rollball(struct mii_bus *bus, int phy_id, int devad,
 	buf[2] = (reg >> 8) & 0xff;
 	buf[3] = reg & 0xff;
 
-	ret = i2c_rollball_mii_cmd(bus, bus_addr, ROLLBALL_CMD_READ, buf,
-				   sizeof(buf));
-	if (ret < 0)
-		return ret;
+	/* Some modules (e.g. OEM SFP-10G-T with a BCM84891) occasionally
+	 * take longer than the polling budget to execute a command. Since
+	 * returning 0xffff for a timed-out read is indistinguishable from
+	 * register data, retry the command a few times first; re-issuing
+	 * the same read is idempotent.
+	 *
+	 * Until the mailbox has completed its first command, however, a
+	 * timeout means the module MCU is still booting (it gates access
+	 * for up to 25 seconds after insertion) or never implements the
+	 * protocol, and re-issuing only multiplies the time each probe
+	 * attempt spends against a deaf mailbox: issue the command once.
+	 * A first command lost to a stall at the wake boundary costs one
+	 * extra probe retry cycle; every later command in the same scan
+	 * runs with the mailbox open and full retry protection.
+	 */
+	retries = mi->rollball_open ? ROLLBALL_CMD_RETRIES : 1;
+	for (i = 0; i < retries; i++) {
+		ret = i2c_rollball_mii_cmd(bus, bus_addr, ROLLBALL_CMD_READ,
+					   buf, sizeof(buf));
+		if (ret < 0)
+			return ret;
 
-	ret = i2c_rollball_mii_poll(bus, bus_addr, res, sizeof(res));
+		ret = i2c_rollball_mii_poll(bus, bus_addr, res, sizeof(res));
+		if (ret != -ETIMEDOUT)
+			break;
+	}
+
 	if (ret == -ETIMEDOUT)
 		return 0xffff;
 	else if (ret < 0)
@@ -393,7 +477,8 @@ static int i2c_mii_read_rollball(struct mii_bus *bus, int phy_id, int devad,
 static int i2c_mii_write_rollball(struct mii_bus *bus, int phy_id, int devad,
 				  int reg, u16 val)
 {
-	int bus_addr, ret;
+	struct mdio_i2c *mi = bus->priv;
+	int bus_addr, ret, retries, i;
 	u8 buf[6];
 
 	bus_addr = i2c_mii_phy_addr(phy_id);
@@ -407,12 +492,18 @@ static int i2c_mii_write_rollball(struct mii_bus *bus, int phy_id, int devad,
 	buf[4] = val >> 8;
 	buf[5] = val & 0xff;
 
-	ret = i2c_rollball_mii_cmd(bus, bus_addr, ROLLBALL_CMD_WRITE, buf,
-				   sizeof(buf));
-	if (ret < 0)
-		return ret;
+	retries = mi->rollball_open ? ROLLBALL_CMD_RETRIES : 1;
+	for (i = 0; i < retries; i++) {
+		ret = i2c_rollball_mii_cmd(bus, bus_addr, ROLLBALL_CMD_WRITE,
+					   buf, sizeof(buf));
+		if (ret < 0)
+			return ret;
 
-	ret = i2c_rollball_mii_poll(bus, bus_addr, NULL, 0);
+		ret = i2c_rollball_mii_poll(bus, bus_addr, NULL, 0);
+		if (ret != -ETIMEDOUT)
+			break;
+	}
+
 	if (ret < 0)
 		return ret;
 
@@ -461,19 +552,21 @@ static bool mdio_i2c_check_functionality(struct i2c_adapter *i2c,
 struct mii_bus *mdio_i2c_alloc(struct device *parent, struct i2c_adapter *i2c,
 			       enum mdio_i2c_proto protocol)
 {
+	struct mdio_i2c *mi;
 	struct mii_bus *mii;
 	int ret;
 
 	if (!mdio_i2c_check_functionality(i2c, protocol))
 		return ERR_PTR(-EINVAL);
 
-	mii = mdiobus_alloc();
+	mii = mdiobus_alloc_size(sizeof(*mi));
 	if (!mii)
 		return ERR_PTR(-ENOMEM);
 
 	snprintf(mii->id, MII_BUS_ID_SIZE, "i2c:%s", dev_name(parent));
 	mii->parent = parent;
-	mii->priv = i2c;
+	mi = mii->priv;
+	mi->i2c = i2c;
 
 	/* Only use SMBus if we have no other choice */
 	if (i2c_check_functionality(i2c, I2C_FUNC_SMBUS_BYTE_DATA) &&
