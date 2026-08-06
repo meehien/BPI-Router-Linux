@@ -291,6 +291,7 @@ struct sfp {
 	unsigned char sm_fault_retries;
 	unsigned char sm_phy_retries;
 	struct delayed_work sm_phy_probe;
+	unsigned int sm_phy_probe_gen;
 
 	struct sfp_eeprom_id id;
 	unsigned int module_power_mW;
@@ -2115,10 +2116,66 @@ static void sfp_sm_phy_detach(struct sfp *sfp)
 	sfp->mod_phy = NULL;
 }
 
+static bool sfp_c45_ids_plausible(struct phy_device *phy)
+{
+	int i;
+
+	/* Absent MMDs leave their identifier zero; a gated or timed-out
+	 * RollBall access reads 0xffff, so an identifier with either
+	 * 16-bit half at 0xffff is corrupt. Require at least one fully
+	 * plausible identifier before accepting the PHY.
+	 */
+	for (i = 1; i < ARRAY_SIZE(phy->c45_ids.device_ids); i++) {
+		u32 id = phy->c45_ids.device_ids[i];
+
+		if (id && (id & 0xffff) != 0xffff && (id >> 16) != 0xffff)
+			return true;
+	}
+
+	return false;
+}
+
+/* Register @phy and attach it to the upstream.
+ * Must be called with rtnl and sfp->sm_mutex held.
+ */
+static int sfp_sm_attach_phy(struct sfp *sfp, struct phy_device *phy)
+{
+	int err;
+
+	/* Mark this PHY as being on a SFP module */
+	phy->is_on_sfp_module = true;
+
+	err = phy_device_register(phy);
+	if (err) {
+		phy_device_free(phy);
+		dev_err(sfp->dev, "phy_device_register failed: %pe\n",
+			ERR_PTR(err));
+		return err;
+	}
+
+	err = sfp_add_phy(sfp->sfp_bus, phy);
+	if (err) {
+		if (phy->is_c45)
+			dev_err(sfp->dev,
+				"PHY c45 ids: PMA 0x%08x PCS 0x%08x AN 0x%08x devs_in_pkg 0x%08x\n",
+				phy->c45_ids.device_ids[MDIO_MMD_PMAPMD],
+				phy->c45_ids.device_ids[MDIO_MMD_PCS],
+				phy->c45_ids.device_ids[MDIO_MMD_AN],
+				phy->c45_ids.devices_in_package);
+		phy_device_remove(phy);
+		phy_device_free(phy);
+		dev_err(sfp->dev, "sfp_add_phy failed: %pe\n", ERR_PTR(err));
+		return err;
+	}
+
+	sfp->mod_phy = phy;
+
+	return 0;
+}
+
 static int sfp_sm_probe_phy(struct sfp *sfp, int addr, bool is_c45)
 {
 	struct phy_device *phy;
-	int err;
 
 	phy = get_phy_device(sfp->i2c_mii, addr, is_c45);
 	if (phy == ERR_PTR(-ENODEV))
@@ -2137,64 +2194,15 @@ static int sfp_sm_probe_phy(struct sfp *sfp, int addr, bool is_c45)
 	 * physical re-plug. Treat all-zero identifiers as "PHY not ready"
 	 * instead, so the existing R_PHY_RETRY/phy_t_retry logic applies.
 	 */
-	if (is_c45) {
-		bool ids_valid = false;
-		int i;
-
-		/* Absent MMDs leave their identifier zero; a gated or
-		 * timed-out RollBall access reads 0xffff, so an identifier
-		 * with either 16-bit half at 0xffff is corrupt. Require at
-		 * least one fully plausible identifier before accepting
-		 * the PHY.
-		 */
-		for (i = 1; i < ARRAY_SIZE(phy->c45_ids.device_ids); i++) {
-			u32 id = phy->c45_ids.device_ids[i];
-
-			if (id && (id & 0xffff) != 0xffff &&
-			    (id >> 16) != 0xffff) {
-				ids_valid = true;
-				break;
-			}
-		}
-
-		if (!ids_valid) {
-			dev_info(sfp->dev,
-				 "PHY identifiers unstable (devs_in_pkg 0x%08x), retrying\n",
-				 phy->c45_ids.devices_in_package);
-			phy_device_free(phy);
-			return -ENODEV;
-		}
-	}
-
-	/* Mark this PHY as being on a SFP module */
-	phy->is_on_sfp_module = true;
-
-	err = phy_device_register(phy);
-	if (err) {
+	if (is_c45 && !sfp_c45_ids_plausible(phy)) {
+		dev_info(sfp->dev,
+			 "PHY identifiers unstable (devs_in_pkg 0x%08x), retrying\n",
+			 phy->c45_ids.devices_in_package);
 		phy_device_free(phy);
-		dev_err(sfp->dev, "phy_device_register failed: %pe\n",
-			ERR_PTR(err));
-		return err;
+		return -ENODEV;
 	}
 
-	err = sfp_add_phy(sfp->sfp_bus, phy);
-	if (err) {
-		if (is_c45)
-			dev_err(sfp->dev,
-				"PHY c45 ids: PMA 0x%08x PCS 0x%08x AN 0x%08x devs_in_pkg 0x%08x\n",
-				phy->c45_ids.device_ids[MDIO_MMD_PMAPMD],
-				phy->c45_ids.device_ids[MDIO_MMD_PCS],
-				phy->c45_ids.device_ids[MDIO_MMD_AN],
-				phy->c45_ids.devices_in_package);
-		phy_device_remove(phy);
-		phy_device_free(phy);
-		dev_err(sfp->dev, "sfp_add_phy failed: %pe\n", ERR_PTR(err));
-		return err;
-	}
-
-	sfp->mod_phy = phy;
-
-	return 0;
+	return sfp_sm_attach_phy(sfp, phy);
 }
 
 static void sfp_sm_link_up(struct sfp *sfp)
@@ -2321,18 +2329,25 @@ static int sfp_sm_probe_for_phy(struct sfp *sfp)
 static void sfp_sm_phy_probe_work(struct work_struct *work)
 {
 	struct sfp *sfp = container_of(work, struct sfp, sm_phy_probe.work);
-	int ret;
+	struct phy_device *phy;
+	unsigned int gen;
+	int err;
 
-	rtnl_lock();
-	mutex_lock(&sfp->sm_mutex);
-
-	/* The module may have been removed or the device taken down
-	 * while this work was pending: the teardown path cancels this
-	 * work, but not synchronously. Probe only while the module is
-	 * started and no PHY is attached yet.
+	/* Phase 1: scan the PHY identifiers through the module's
+	 * mailbox. This is the slow part - each register read costs
+	 * tens to hundreds of ms, and reads issued before the mailbox
+	 * has opened each burn the full polling budget - so it runs
+	 * under sm_mutex only. This cage's state machine is held for
+	 * the duration, as it always was while probing, but rtnl
+	 * stays free: other interfaces' bring-up and userspace
+	 * netlink no longer serialise behind this module's wake
+	 * window.
+	 *
+	 * The retry counter is only ever touched by this work (a
+	 * single, self-requeueing instance) and by init_done before
+	 * the first queue, so it needs no locking.
 	 */
-	if (sfp->mod_phy || !sfp->i2c_mii)
-		goto out;
+	mutex_lock(&sfp->sm_mutex);
 
 	switch (sfp->sm_state) {
 	case SFP_S_WAIT_LOS:
@@ -2344,45 +2359,96 @@ static void sfp_sm_phy_probe_work(struct work_struct *work)
 		 * still present and started. Look again later without
 		 * consuming a retry.
 		 */
+		mutex_unlock(&sfp->sm_mutex);
 		queue_delayed_work(system_percpu_wq, &sfp->sm_phy_probe,
 				   sfp->phy_t_retry);
-		goto out;
+		return;
 	default:
-		goto out;
+		/* Torn down or failed; a fresh probe sequence is
+		 * queued from init_done on the next module start.
+		 */
+		mutex_unlock(&sfp->sm_mutex);
+		return;
 	}
 
-	ret = sfp_sm_probe_for_phy(sfp);
-	if (ret == -ENODEV) {
-		if (--sfp->sm_phy_retries) {
-			dev_dbg(sfp->dev, "no PHY detected, %u tries left\n",
-				sfp->sm_phy_retries);
-			queue_delayed_work(system_percpu_wq, &sfp->sm_phy_probe,
-					   sfp->phy_t_retry);
-		} else {
-			dev_info(sfp->dev, "no PHY detected\n");
-		}
-	} else if (ret) {
-		/* Unlike the foreground probe, an error does not fail
-		 * the module: the datapath has been running without
-		 * the PHY since module start and continues to do so.
-		 * The mailbox may merely have stalled mid-attach, so
-		 * retry within the same budget.
-		 */
-		if (--sfp->sm_phy_retries) {
-			dev_warn(sfp->dev,
-				 "PHY probe failed: %pe, %u tries left\n",
-				 ERR_PTR(ret), sfp->sm_phy_retries);
-			queue_delayed_work(system_percpu_wq, &sfp->sm_phy_probe,
-					   sfp->phy_t_retry);
-		} else {
-			dev_warn(sfp->dev,
-				 "PHY probe failed: %pe, continuing without a PHY\n",
-				 ERR_PTR(ret));
-		}
+	if (sfp->mod_phy || !sfp->i2c_mii) {
+		mutex_unlock(&sfp->sm_mutex);
+		return;
 	}
-out:
+
+	gen = sfp->sm_phy_probe_gen;
+	phy = get_phy_device(sfp->i2c_mii, SFP_PHY_ADDR_ROLLBALL, true);
+	mutex_unlock(&sfp->sm_mutex);
+
+	if (phy == ERR_PTR(-ENODEV))
+		goto not_ready;
+	if (IS_ERR(phy)) {
+		dev_err(sfp->dev, "mdiobus scan returned %pe\n", phy);
+		err = PTR_ERR(phy);
+		goto failed;
+	}
+	if (!sfp_c45_ids_plausible(phy)) {
+		dev_info(sfp->dev,
+			 "PHY identifiers unstable (devs_in_pkg 0x%08x), retrying\n",
+			 phy->c45_ids.devices_in_package);
+		phy_device_free(phy);
+		goto not_ready;
+	}
+
+	/* Phase 2: register and attach, which needs rtnl. The module
+	 * may have been torn down - or removed and replaced, with the
+	 * mdiobus recreated - while no lock was held: the generation
+	 * counter, bumped each time init_done starts a probe
+	 * sequence, detects both, and the replacement module's own
+	 * probe sequence is unaffected by this one bailing out.
+	 */
+	rtnl_lock();
+	mutex_lock(&sfp->sm_mutex);
+
+	if (gen != sfp->sm_phy_probe_gen || sfp->mod_phy ||
+	    (sfp->sm_state != SFP_S_WAIT_LOS &&
+	     sfp->sm_state != SFP_S_LINK_UP)) {
+		mutex_unlock(&sfp->sm_mutex);
+		rtnl_unlock();
+		phy_device_free(phy);
+		return;
+	}
+
+	err = sfp_sm_attach_phy(sfp, phy);
+
 	mutex_unlock(&sfp->sm_mutex);
 	rtnl_unlock();
+
+	if (!err)
+		return;
+
+failed:
+	/* Unlike the foreground probe, an error does not fail the
+	 * module: the datapath has been running without the PHY since
+	 * module start and continues to do so. The mailbox may merely
+	 * have stalled mid-attach, so retry within the same budget.
+	 */
+	if (--sfp->sm_phy_retries) {
+		dev_warn(sfp->dev, "PHY probe failed: %pe, %u tries left\n",
+			 ERR_PTR(err), sfp->sm_phy_retries);
+		queue_delayed_work(system_percpu_wq, &sfp->sm_phy_probe,
+				   sfp->phy_t_retry);
+	} else {
+		dev_warn(sfp->dev,
+			 "PHY probe failed: %pe, continuing without a PHY\n",
+			 ERR_PTR(err));
+	}
+	return;
+
+not_ready:
+	if (--sfp->sm_phy_retries) {
+		dev_dbg(sfp->dev, "no PHY detected, %u tries left\n",
+			sfp->sm_phy_retries);
+		queue_delayed_work(system_percpu_wq, &sfp->sm_phy_probe,
+				   sfp->phy_t_retry);
+	} else {
+		dev_info(sfp->dev, "no PHY detected\n");
+	}
 }
 
 static int sfp_module_parse_power(struct sfp *sfp)
@@ -3097,6 +3163,7 @@ static void sfp_sm_main(struct sfp *sfp, unsigned int event)
 				}
 				sfp_sm_link_check_los(sfp);
 				sfp->sm_fault_retries = N_FAULT;
+				sfp->sm_phy_probe_gen++;
 				queue_delayed_work(system_percpu_wq,
 						   &sfp->sm_phy_probe, 0);
 				break;
