@@ -290,6 +290,7 @@ struct sfp {
 	unsigned short sm_state;
 	unsigned char sm_fault_retries;
 	unsigned char sm_phy_retries;
+	struct delayed_work sm_phy_probe;
 
 	struct sfp_eeprom_id id;
 	unsigned int module_power_mW;
@@ -2306,6 +2307,84 @@ static int sfp_sm_probe_for_phy(struct sfp *sfp)
 	return err;
 }
 
+/* RollBall modules run their datapath autonomously: the module MCU
+ * loads the PHY firmware and runs copper autonegotiation by itself,
+ * while gating mailbox access to the PHY for up to 25 seconds after
+ * insertion (and serving it at tens to hundreds of ms per register
+ * afterwards). The module is therefore started without a PHY, and the
+ * PHY is probed here, in the background, until the mailbox opens. On
+ * success, sfp_add_phy() attaches the PHY to the running upstream and
+ * starts it; on retry exhaustion or a probe failure the module simply
+ * continues to run without a PHY, as it does on hosts that cannot
+ * access the mailbox at all.
+ */
+static void sfp_sm_phy_probe_work(struct work_struct *work)
+{
+	struct sfp *sfp = container_of(work, struct sfp, sm_phy_probe.work);
+	int ret;
+
+	rtnl_lock();
+	mutex_lock(&sfp->sm_mutex);
+
+	/* The module may have been removed or the device taken down
+	 * while this work was pending: the teardown path cancels this
+	 * work, but not synchronously. Probe only while the module is
+	 * started and no PHY is attached yet.
+	 */
+	if (sfp->mod_phy || !sfp->i2c_mii)
+		goto out;
+
+	switch (sfp->sm_state) {
+	case SFP_S_WAIT_LOS:
+	case SFP_S_LINK_UP:
+		break;
+	case SFP_S_TX_FAULT:
+	case SFP_S_REINIT:
+		/* Transmit fault recovery in progress; the module is
+		 * still present and started. Look again later without
+		 * consuming a retry.
+		 */
+		queue_delayed_work(system_percpu_wq, &sfp->sm_phy_probe,
+				   sfp->phy_t_retry);
+		goto out;
+	default:
+		goto out;
+	}
+
+	ret = sfp_sm_probe_for_phy(sfp);
+	if (ret == -ENODEV) {
+		if (--sfp->sm_phy_retries) {
+			dev_dbg(sfp->dev, "no PHY detected, %u tries left\n",
+				sfp->sm_phy_retries);
+			queue_delayed_work(system_percpu_wq, &sfp->sm_phy_probe,
+					   sfp->phy_t_retry);
+		} else {
+			dev_info(sfp->dev, "no PHY detected\n");
+		}
+	} else if (ret) {
+		/* Unlike the foreground probe, an error does not fail
+		 * the module: the datapath has been running without
+		 * the PHY since module start and continues to do so.
+		 * The mailbox may merely have stalled mid-attach, so
+		 * retry within the same budget.
+		 */
+		if (--sfp->sm_phy_retries) {
+			dev_warn(sfp->dev,
+				 "PHY probe failed: %pe, %u tries left\n",
+				 ERR_PTR(ret), sfp->sm_phy_retries);
+			queue_delayed_work(system_percpu_wq, &sfp->sm_phy_probe,
+					   sfp->phy_t_retry);
+		} else {
+			dev_warn(sfp->dev,
+				 "PHY probe failed: %pe, continuing without a PHY\n",
+				 ERR_PTR(ret));
+		}
+	}
+out:
+	mutex_unlock(&sfp->sm_mutex);
+	rtnl_unlock();
+}
+
 static int sfp_module_parse_power(struct sfp *sfp)
 {
 	u32 power_mW = 1000;
@@ -2922,6 +3001,7 @@ static void sfp_sm_main(struct sfp *sfp, unsigned int event)
 			sfp_sm_link_down(sfp);
 		if (sfp->sm_state > SFP_S_INIT)
 			sfp_module_stop(sfp->sfp_bus);
+		cancel_delayed_work(&sfp->sm_phy_probe);
 		if (sfp->mod_phy)
 			sfp_sm_phy_detach(sfp);
 		if (sfp->i2c_mii)
@@ -3000,6 +3080,27 @@ static void sfp_sm_main(struct sfp *sfp, unsigned int event)
 				break;
 			}
 			sfp->sm_phy_retries = R_PHY_RETRY;
+
+			/* RollBall modules gate PHY mailbox access for
+			 * up to 25 seconds after insertion while their
+			 * MCU boots the PHY firmware, but the datapath
+			 * is autonomous and typically live well before
+			 * that. Do not hold the link hostage to the
+			 * management mailbox: start the module now and
+			 * attach the PHY from the background probe once
+			 * the mailbox opens.
+			 */
+			if (sfp->mdio_protocol == MDIO_I2C_ROLLBALL) {
+				if (sfp_module_start(sfp->sfp_bus)) {
+					sfp_sm_next(sfp, SFP_S_FAIL, 0);
+					break;
+				}
+				sfp_sm_link_check_los(sfp);
+				sfp->sm_fault_retries = N_FAULT;
+				queue_delayed_work(system_percpu_wq,
+						   &sfp->sm_phy_probe, 0);
+				break;
+			}
 			goto phy_probe;
 		}
 		break;
@@ -3311,6 +3412,7 @@ static struct sfp *sfp_alloc(struct device *dev)
 	mutex_init(&sfp->st_mutex);
 	INIT_DELAYED_WORK(&sfp->poll, sfp_poll);
 	INIT_DELAYED_WORK(&sfp->timeout, sfp_timeout);
+	INIT_DELAYED_WORK(&sfp->sm_phy_probe, sfp_sm_phy_probe_work);
 
 	sfp_hwmon_init(sfp);
 
@@ -3325,6 +3427,7 @@ static void sfp_cleanup(void *data)
 
 	cancel_delayed_work_sync(&sfp->poll);
 	cancel_delayed_work_sync(&sfp->timeout);
+	cancel_delayed_work_sync(&sfp->sm_phy_probe);
 	if (sfp->i2c_mii) {
 		mdiobus_unregister(sfp->i2c_mii);
 		mdiobus_free(sfp->i2c_mii);
@@ -3540,6 +3643,7 @@ static void sfp_shutdown(struct platform_device *pdev)
 
 	cancel_delayed_work_sync(&sfp->poll);
 	cancel_delayed_work_sync(&sfp->timeout);
+	cancel_delayed_work_sync(&sfp->sm_phy_probe);
 }
 
 static struct platform_driver sfp_driver = {
