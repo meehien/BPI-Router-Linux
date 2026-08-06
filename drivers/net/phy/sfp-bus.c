@@ -736,8 +736,21 @@ int sfp_add_phy(struct sfp_bus *bus, struct phy_device *phydev)
 	if (ops && ops->connect_phy)
 		ret = ops->connect_phy(bus->upstream, phydev);
 
-	if (ret == 0)
+	if (ret == 0) {
 		bus->phydev = phydev;
+
+		/* When the PHY is attached in the background after the
+		 * module has already been started (RollBall modules,
+		 * whose management mailbox opens long after the
+		 * datapath is live), the upstream's module_start
+		 * method ran before the PHY existed and could not
+		 * start it. Preserve the started-bus => started-PHY
+		 * invariant here; sfp_module_stop() stops the PHY via
+		 * the upstream as usual.
+		 */
+		if (bus->started)
+			phy_start(phydev);
+	}
 
 	return ret;
 }
