@@ -3472,6 +3472,23 @@ static int mtk_hwlro_get_ipaddr_idx(struct net_device *dev, u32 ip4dst)
 	return i;
 }
 
+#define MTK_PRIV_FLAG_HWLRO	BIT(0)
+
+static const char mtk_priv_flags_strings[][ETH_GSTRING_LEN] = {
+	"hw-lro",
+};
+
+/* Whether this mac's programmed LRO destination rules should be live in
+ * hardware: either the stack level NETIF_F_LRO is enabled, or the hw-lro
+ * private flag holds them on independently of the stack.
+ */
+static bool mtk_hwlro_active(struct net_device *dev)
+{
+	struct mtk_mac *mac = netdev_priv(dev);
+
+	return (dev->features & NETIF_F_LRO) || mac->hwlro_force;
+}
+
 static int mtk_hwlro_add_ipaddr(struct net_device *dev,
 				struct ethtool_rxnfc *cmd)
 {
@@ -3495,7 +3512,7 @@ static int mtk_hwlro_add_ipaddr(struct net_device *dev,
 	mac->hwlro_ip[fsp->location] = ip4dst;
 	mac->hwlro_ip_cnt = mtk_hwlro_get_ip_cnt(mac);
 
-	if (dev->features & NETIF_F_LRO)
+	if (mtk_hwlro_active(dev))
 		mtk_hwlro_val_ipaddr(eth, hwlro_idx, ip4dst);
 
 	return 0;
@@ -3730,11 +3747,14 @@ static netdev_features_t mtk_fix_features(struct net_device *dev,
 static int mtk_set_features(struct net_device *dev, netdev_features_t features)
 {
 	netdev_features_t diff = dev->features ^ features;
+	struct mtk_mac *mac = netdev_priv(dev);
 
-	if ((diff & NETIF_F_LRO) && !(features & NETIF_F_LRO))
-		mtk_hwlro_netdev_disable(dev);
-	else if ((diff & NETIF_F_LRO) && (features & NETIF_F_LRO))
-		mtk_hwlro_netdev_enable(dev);
+	if ((diff & NETIF_F_LRO) && !mac->hwlro_force) {
+		if (features & NETIF_F_LRO)
+			mtk_hwlro_netdev_enable(dev);
+		else
+			mtk_hwlro_netdev_disable(dev);
+	}
 
 	return 0;
 }
@@ -5438,6 +5458,10 @@ static void mtk_get_strings(struct net_device *dev, u32 stringset, u8 *data)
 			page_pool_ethtool_stats_get_strings(data);
 		break;
 	}
+	case ETH_SS_PRIV_FLAGS:
+		for (i = 0; i < ARRAY_SIZE(mtk_priv_flags_strings); i++)
+			ethtool_puts(&data, mtk_priv_flags_strings[i]);
+		break;
 	default:
 		break;
 	}
@@ -5454,6 +5478,8 @@ static int mtk_get_sset_count(struct net_device *dev, int sset)
 			count += page_pool_ethtool_stats_get_count();
 		return count;
 	}
+	case ETH_SS_PRIV_FLAGS:
+		return ARRAY_SIZE(mtk_priv_flags_strings);
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -5568,6 +5594,39 @@ static int mtk_set_rxnfc(struct net_device *dev, struct ethtool_rxnfc *cmd)
 	}
 
 	return ret;
+}
+
+static u32 mtk_get_priv_flags(struct net_device *dev)
+{
+	struct mtk_mac *mac = netdev_priv(dev);
+
+	return mac->hwlro_force ? MTK_PRIV_FLAG_HWLRO : 0;
+}
+
+static int mtk_set_priv_flags(struct net_device *dev, u32 flags)
+{
+	struct mtk_mac *mac = netdev_priv(dev);
+	bool on = !!(flags & MTK_PRIV_FLAG_HWLRO);
+
+	if (flags & ~MTK_PRIV_FLAG_HWLRO)
+		return -EOPNOTSUPP;
+
+	if (on && !mac->hw->hwlro)
+		return -EOPNOTSUPP;
+
+	if (on == mac->hwlro_force)
+		return 0;
+
+	mac->hwlro_force = on;
+
+	if (!(dev->features & NETIF_F_LRO)) {
+		if (on)
+			mtk_hwlro_netdev_enable(dev);
+		else
+			mtk_hwlro_netdev_disable(dev);
+	}
+
+	return 0;
 }
 
 static void mtk_get_pauseparam(struct net_device *dev, struct ethtool_pauseparam *pause)
@@ -5707,6 +5766,8 @@ static const struct ethtool_ops mtk_ethtool_ops = {
 	.get_link		= ethtool_op_get_link,
 	.get_strings		= mtk_get_strings,
 	.get_sset_count		= mtk_get_sset_count,
+	.get_priv_flags		= mtk_get_priv_flags,
+	.set_priv_flags		= mtk_set_priv_flags,
 	.get_ethtool_stats	= mtk_get_ethtool_stats,
 	.get_pauseparam		= mtk_get_pauseparam,
 	.set_pauseparam		= mtk_set_pauseparam,
