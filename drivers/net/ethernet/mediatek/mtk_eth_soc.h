@@ -1653,6 +1653,7 @@ struct mtk_mac {
 	struct mtk_hw_stats		*hw_stats;
 	u32				hwlro_ip[MTK_MAX_LRO_IP_CNT];
 	int				hwlro_ip_cnt;
+	bool				hwlro_force;
 	unsigned int			syscfg0;
 	struct notifier_block		device_notifier;
 };
