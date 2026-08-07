@@ -4282,6 +4282,13 @@ static int mtk_open(struct net_device *dev)
 		refcount_inc(&eth->dma_refcnt);
 	}
 
+	/* the hardware reset on the down/up cycle cleared MYIP_VLD for every
+	 * ring; re-validate this mac's programmed destination rules if its
+	 * LRO is meant to be live
+	 */
+	if (eth->hwlro && mtk_hwlro_active(dev))
+		mtk_hwlro_netdev_enable(dev);
+
 	phylink_start(mac->phylink);
 	netif_tx_start_all_queues(dev);
 
