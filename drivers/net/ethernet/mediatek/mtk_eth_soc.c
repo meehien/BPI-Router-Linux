@@ -3495,7 +3495,8 @@ static int mtk_hwlro_add_ipaddr(struct net_device *dev,
 	mac->hwlro_ip[fsp->location] = ip4dst;
 	mac->hwlro_ip_cnt = mtk_hwlro_get_ip_cnt(mac);
 
-	mtk_hwlro_val_ipaddr(eth, hwlro_idx, ip4dst);
+	if (dev->features & NETIF_F_LRO)
+		mtk_hwlro_val_ipaddr(eth, hwlro_idx, ip4dst);
 
 	return 0;
 }
