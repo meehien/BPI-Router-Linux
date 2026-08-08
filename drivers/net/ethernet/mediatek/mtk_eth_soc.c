@@ -3445,7 +3445,7 @@ static int mtk_hwlro_add_ipaddr_idx(struct net_device *dev, u32 ip4dst)
 	return i;
 }
 
-static int mtk_hwlro_get_ipaddr_idx(struct net_device *dev, u32 ip4dst)
+static int __mtk_hwlro_get_ipaddr_idx(struct net_device *dev, u32 ip4dst)
 {
 	struct mtk_mac *mac = netdev_priv(dev);
 	struct mtk_eth *eth = mac->hw;
@@ -3456,15 +3456,20 @@ static int mtk_hwlro_get_ipaddr_idx(struct net_device *dev, u32 ip4dst)
 	for (i = 1; i <= MTK_HW_LRO_DIP_NUM(eth); i++) {
 		reg_val = mtk_r32(eth, MTK_LRO_DIP_DW0_CFG(eth->soc->reg_map, i));
 		if (reg_val == ip4dst)
-			break;
+			return i;
 	}
 
-	if (i >= MTK_HW_LRO_DIP_NUM(eth) + 1) {
+	return -ENOENT;
+}
+
+static int mtk_hwlro_get_ipaddr_idx(struct net_device *dev, u32 ip4dst)
+{
+	int hwlro_idx = __mtk_hwlro_get_ipaddr_idx(dev, ip4dst);
+
+	if (hwlro_idx < 0)
 		netdev_warn(dev, "DIP address is not exist!\n");
-		return -ENOENT;
-	}
 
-	return i;
+	return hwlro_idx;
 }
 
 #define MTK_PRIV_FLAG_HWLRO	BIT(0)
@@ -3567,7 +3572,13 @@ static void mtk_hwlro_netdev_disable(struct net_device *dev)
 		if (mac->hwlro_ip[i] == 0)
 			continue;
 
-		hwlro_idx = mtk_hwlro_get_ipaddr_idx(dev, mac->hwlro_ip[i]);
+		/* the address is only already in a DIP slot if the rule was
+		 * live when it was stored; a rule stored while LRO was off
+		 * needs a slot allocated for it now
+		 */
+		hwlro_idx = __mtk_hwlro_get_ipaddr_idx(dev, mac->hwlro_ip[i]);
+		if (hwlro_idx < 0)
+			hwlro_idx = mtk_hwlro_add_ipaddr_idx(dev, mac->hwlro_ip[i]);
 		if (hwlro_idx < 0)
 			continue;
 
