@@ -1830,7 +1830,7 @@ static ssize_t hw_lro_auto_tlb_write(struct file *file, const char __user *buffe
 	if (p_token)
 		ret = kstrtol(p_token, 10, &y);
 
-	if (lro_dbg_func[x] && (ARRAY_SIZE(lro_dbg_func) > x))
+	if (x >= 0 && x < ARRAY_SIZE(lro_dbg_func) && lro_dbg_func[x])
 		(*lro_dbg_func[x]) (y);
 
 	return count;
