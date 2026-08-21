@@ -1362,14 +1362,49 @@ err_get_chdb:
 	return ret;
 }
 
+/*
+ * Some modems (e.g. the Sierra Wireless EM919x) bring their PCIe link up
+ * from the boot ROM with the SoC vendor's default subsystem IDs and only
+ * program their own once the modem firmware is running. If the bus was
+ * enumerated before that point, the PCI core cached the placeholder IDs
+ * and the driver matched the wrong table entry. Re-read the subsystem IDs
+ * at probe and re-match against our table if they have changed since.
+ */
+static const struct pci_device_id *mhi_pci_rematch(struct pci_dev *pdev,
+						   const struct pci_device_id *id)
+{
+	const struct pci_device_id *new_id;
+	u16 ssvid, ssid;
+
+	if (pci_read_config_word(pdev, PCI_SUBSYSTEM_VENDOR_ID, &ssvid) ||
+	    pci_read_config_word(pdev, PCI_SUBSYSTEM_ID, &ssid))
+		return id;
+
+	if (ssvid == pdev->subsystem_vendor && ssid == pdev->subsystem_device)
+		return id;
+
+	dev_info(&pdev->dev, "subsystem ID changed since enumeration: %04x:%04x -> %04x:%04x\n",
+		 pdev->subsystem_vendor, pdev->subsystem_device, ssvid, ssid);
+
+	pdev->subsystem_vendor = ssvid;
+	pdev->subsystem_device = ssid;
+
+	new_id = pci_match_id(mhi_pci_id_table, pdev);
+
+	return new_id ?: id;
+}
+
 static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
-	const struct mhi_pci_dev_info *info = (struct mhi_pci_dev_info *) id->driver_data;
+	const struct mhi_pci_dev_info *info;
 	const struct mhi_controller_config *mhi_cntrl_config;
 	struct mhi_pci_device *mhi_pdev;
 	struct mhi_controller *mhi_cntrl;
 	unsigned int dma_data_width;
 	int err;
+
+	id = mhi_pci_rematch(pdev, id);
+	info = (struct mhi_pci_dev_info *) id->driver_data;
 
 	dev_info(&pdev->dev, "MHI PCI device found: %s\n", info->name);
 
