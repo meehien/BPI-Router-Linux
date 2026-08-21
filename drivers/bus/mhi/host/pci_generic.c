@@ -762,6 +762,7 @@ static const struct mhi_pci_dev_info mhi_sierra_em919x_info = {
 	.dma_data_width = 32,
 	.mru_default = 32768,
 	.sideband_wake = false,
+	.no_m3 = true,
 };
 
 static const struct mhi_channel_config mhi_telit_fn980_hw_v1_channels[] = {
