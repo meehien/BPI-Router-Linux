@@ -590,12 +590,16 @@
 	pcie-2-hog {
 		gpio-hog;
 		gpios = <79 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "pcie2-lane-sel";
 	};
 
 	/* 1L1 0=key-b (CN18), 1=key-m (CN14) */
 	pcie-3-hog {
 		gpio-hog;
 		gpios = <63 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "pcie3-lane-sel";
 	};
 
 	pwm0_pins: pwm0-pins {
