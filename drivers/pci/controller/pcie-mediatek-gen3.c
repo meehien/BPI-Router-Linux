@@ -72,6 +72,12 @@
  */
 #define PCIE_BRG_RST_RDY_MS		10
 
+/*
+ * PCIe r6.0, sec 6.6.1: a device may take up to 1 s after PERST# deassertion
+ * before it is able to respond to configuration requests.
+ */
+#define PCIE_LINKUP_TIMEOUT_MS		1000
+
 #define PCIE_LTSSM_STATUS_REG		0x150
 #define PCIE_LTSSM_STATE_MASK		GENMASK(28, 24)
 #define PCIE_LTSSM_STATE(val)		((val & PCIE_LTSSM_STATE_MASK) >> 24)
@@ -584,10 +590,16 @@ static int mtk_pcie_startup_port(struct mtk_gen3_pcie *pcie)
 	if (err)
 		return err;
 
-	/* Check if the link is up or not */
+	/*
+	 * Check if the link is up or not. A link that has not come up by now
+	 * is not fatal: the LTSSM keeps cycling through Detect for as long as
+	 * PERST# stays deasserted, so an endpoint that is still booting will
+	 * train later and can be picked up by a bus rescan. Powering the slot
+	 * down again here would reset such an endpoint on every attempt.
+	 */
 	err = readl_poll_timeout(pcie->base + PCIE_LINK_STATUS_REG, val,
 				 !!(val & PCIE_PORT_LINKUP), 20,
-				 PCI_PM_D3COLD_WAIT * USEC_PER_MSEC);
+				 PCIE_LINKUP_TIMEOUT_MS * USEC_PER_MSEC);
 	if (err) {
 		const char *ltssm_state;
 		int ltssm_index;
@@ -596,19 +608,15 @@ static int mtk_pcie_startup_port(struct mtk_gen3_pcie *pcie)
 		ltssm_index = PCIE_LTSSM_STATE(val);
 		ltssm_state = ltssm_index >= ARRAY_SIZE(ltssm_str) ?
 			      "Unknown state" : ltssm_str[ltssm_index];
-		dev_err(pcie->dev,
-			"PCIe link down, current LTSSM state: %s (%#x)\n",
-			ltssm_state, val);
-		goto err_power_down_device;
+		dev_info(pcie->dev,
+			 "PCIe link down, current LTSSM state: %s (%#x); keeping PERST# deasserted, rescan once the endpoint is ready\n",
+			 ltssm_state, val);
+		return 0;
 	}
 
 	pci_host_common_link_train_delay(pcie->max_link_speed);
 
 	return 0;
-
-err_power_down_device:
-	mtk_pcie_devices_power_down(pcie);
-	return err;
 }
 
 #define MTK_MSI_FLAGS_REQUIRED (MSI_FLAG_USE_DEF_DOM_OPS	| \
