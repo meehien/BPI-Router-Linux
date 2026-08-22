@@ -18,9 +18,12 @@
 #include <linux/irqchip/chained_irq.h>
 #include <linux/irqdomain.h>
 #include <linux/kernel.h>
+#include <linux/list.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/msi.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/of_pci.h>
 #include <linux/pci.h>
@@ -31,6 +34,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
+#include <linux/slab.h>
 
 #include "pci-host-common.h"
 #include "../pci.h"
@@ -241,7 +245,56 @@ struct mtk_gen3_pcie {
 	DECLARE_BITMAP(msi_irq_in_use, PCIE_MSI_IRQS_NUM);
 
 	const struct mtk_gen3_pcie_pdata *soc;
+
+	bool keep_link;
+	bool link_kept;
 };
+
+/*
+ * Ports whose link was deliberately left up by mtk_pcie_remove() because
+ * of "mediatek,keep-link-on-remove". A later probe of the same port skips
+ * the power-up sequence instead of dropping the link it finds.
+ */
+struct mtk_pcie_kept_port {
+	struct list_head node;
+	struct device_node *np;
+};
+
+static LIST_HEAD(mtk_pcie_kept_ports);
+static DEFINE_MUTEX(mtk_pcie_kept_lock);
+
+static void mtk_pcie_kept_add(struct device_node *np)
+{
+	struct mtk_pcie_kept_port *kp = kzalloc(sizeof(*kp), GFP_KERNEL);
+
+	if (!kp)
+		return;
+
+	kp->np = of_node_get(np);
+	mutex_lock(&mtk_pcie_kept_lock);
+	list_add(&kp->node, &mtk_pcie_kept_ports);
+	mutex_unlock(&mtk_pcie_kept_lock);
+}
+
+static bool mtk_pcie_kept_take(struct device_node *np)
+{
+	struct mtk_pcie_kept_port *kp;
+	bool found = false;
+
+	mutex_lock(&mtk_pcie_kept_lock);
+	list_for_each_entry(kp, &mtk_pcie_kept_ports, node) {
+		if (kp->np == np) {
+			list_del(&kp->node);
+			of_node_put(kp->np);
+			kfree(kp);
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&mtk_pcie_kept_lock);
+
+	return found;
+}
 
 /* LTSSM state in PCIE_LTSSM_STATUS_REG bit[28:24] */
 static const char *const ltssm_str[] = {
@@ -586,7 +639,10 @@ static int mtk_pcie_startup_port(struct mtk_gen3_pcie *pcie)
 			return err;
 	}
 
-	err = mtk_pcie_devices_power_up(pcie);
+	if (pcie->link_kept)
+		dev_info(pcie->dev, "link kept across driver rebind, not resetting the slot\n");
+	else
+		err = mtk_pcie_devices_power_up(pcie);
 	if (err)
 		return err;
 
@@ -991,6 +1047,9 @@ static int mtk_pcie_parse_port(struct mtk_gen3_pcie *pcie)
 			pcie->num_lanes = num_lanes;
 	}
 
+	pcie->keep_link = of_property_read_bool(dev->of_node,
+						"mediatek,keep-link-on-remove");
+
 	ret = of_property_read_u32(dev->of_node, "wifi-reset-msleep",
 				   &pcie->wifi_reset_delay_ms);
 	if (!ret) {
@@ -1126,6 +1185,18 @@ static int mtk_pcie_power_up(struct mtk_gen3_pcie *pcie)
 	int err;
 
 	/*
+	 * A previous instance of this driver left the port powered with the
+	 * link up (see mtk_pcie_remove()). Resets, PHY and clocks are still
+	 * in their running state and their counts were never dropped, so
+	 * only the runtime PM state needs to be re-established.
+	 */
+	if (pcie->link_kept) {
+		pm_runtime_enable(dev);
+		pm_runtime_get_sync(dev);
+		return 0;
+	}
+
+	/*
 	 * The controller may have been left out of reset by the bootloader
 	 * so make sure that we get a clean start by asserting resets here.
 	 */
@@ -1216,12 +1287,15 @@ static int mtk_pcie_setup(struct mtk_gen3_pcie *pcie)
 	if (err)
 		return err;
 
+	pcie->link_kept = mtk_pcie_kept_take(pcie->dev->of_node);
+
 	/*
 	 * Deassert the line in order to avoid unbalance in deassert_count
 	 * counter since the bulk is shared.
 	 */
-	reset_control_bulk_deassert(pcie->soc->phy_resets.num_resets,
-				    pcie->phy_resets);
+	if (!pcie->link_kept)
+		reset_control_bulk_deassert(pcie->soc->phy_resets.num_resets,
+					    pcie->phy_resets);
 
 	/* Don't touch the hardware registers before power up */
 	err = pcie->soc->power_up(pcie);
@@ -1316,8 +1390,20 @@ static void mtk_pcie_remove(struct platform_device *pdev)
 	pci_remove_root_bus(host->bus);
 	pci_unlock_rescan_remove();
 
-	mtk_pcie_devices_power_down(pcie);
-	mtk_pcie_power_down(pcie);
+	if (pcie->keep_link) {
+		/*
+		 * Leave the slot, the PHY, the clocks and the resets exactly
+		 * as they are so the link survives until the next probe. Only
+		 * the runtime PM enable/get of mtk_pcie_power_up() is undone.
+		 */
+		dev_info(pcie->dev, "keeping the link up across driver removal\n");
+		mtk_pcie_kept_add(pcie->dev->of_node);
+		pm_runtime_put_sync(pcie->dev);
+		pm_runtime_disable(pcie->dev);
+	} else {
+		mtk_pcie_devices_power_down(pcie);
+		mtk_pcie_power_down(pcie);
+	}
 	pci_pwrctrl_destroy_devices(pcie->dev);
 	mtk_pcie_irq_teardown(pcie);
 }
