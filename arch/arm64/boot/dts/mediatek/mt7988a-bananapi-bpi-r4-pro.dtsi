@@ -523,6 +523,12 @@
 
 /* M.2 (11280000) 1L0 key-m SSD1 CN13 / key-b SIM1 CN15 */
 &pcie2 {
+	/*
+	 * No power control on this slot. A Sierra EM9190 in CN15 does not
+	 * retrain after its link is dropped, so keep the link up across a
+	 * driver rebind instead of cycling PERST#.
+	 */
+	mediatek,keep-link-on-remove;
 	status = "okay";
 };
 
