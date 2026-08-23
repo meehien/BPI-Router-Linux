@@ -901,6 +901,10 @@ static u16 mxl862xx_lag_bridge_port(const struct mxl862xx_priv *priv, int port)
 	return port;
 }
 
+static void mxl862xx_lag_build_pmapper(struct dsa_switch *ds,
+				       const struct dsa_lag *lag,
+				       struct mxl862xx_pmapper *pm);
+
 static int __mxl862xx_set_bridge_port(struct dsa_switch *ds, int port,
 				      u16 bp_id)
 {
@@ -971,6 +975,24 @@ static int __mxl862xx_set_bridge_port(struct dsa_switch *ds, int port,
 				       MXL862XX_BRIDGE_PORT_CONFIG_MASK_EGRESS_VLAN_FILTER1 |
 				       MXL862XX_BRIDGE_PORT_CONFIG_MASK_VLAN_BASED_MAC_LEARNING);
 	br_port_cfg.src_mac_learning_disable = !p->learning;
+
+	/* A LAG's dedicated bridge port is not backed by a physical port,
+	 * so its egress goes through the P-mapper, which distributes
+	 * across the active members. Carry it in the same request as
+	 * everything else: the firmware fills unselected fields from a
+	 * read-back of the entry, and that read-back is empty for bridge
+	 * ports it allocated itself, so a second, partial write would
+	 * clear what this one set.
+	 */
+	if (bp_id != port && p->lag) {
+		br_port_cfg.mask |=
+			cpu_to_le32(MXL862XX_BRIDGE_PORT_CONFIG_MASK_EGRESS_CTP_MAPPING);
+		br_port_cfg.dest_logical_port_id = port;
+		br_port_cfg.pmapper_enable = 1;
+		br_port_cfg.pmapper_mapping_mode =
+			cpu_to_le32(MXL862XX_PMAPPER_MAPPING_LAG);
+		mxl862xx_lag_build_pmapper(ds, p->lag, &br_port_cfg.pmapper);
+	}
 
 	/* Extended VLAN block assignments.
 	 * Ingress: block_size is sent as-is (all entries are finals).
@@ -2572,7 +2594,6 @@ static int mxl862xx_lag_disable_pmapper(struct dsa_switch *ds, u16 bp_id)
 	bp_cfg.bridge_port_id = cpu_to_le16(bp_id);
 	bp_cfg.mask = cpu_to_le32(
 		MXL862XX_BRIDGE_PORT_CONFIG_MASK_EGRESS_CTP_MAPPING);
-	bp_cfg.dest_logical_port_id = bp_id;
 	bp_cfg.pmapper_enable = 0;
 
 	return MXL862XX_API_WRITE(priv, MXL862XX_BRIDGEPORT_CONFIGSET, bp_cfg);
@@ -2584,15 +2605,13 @@ static int mxl862xx_lag_disable_pmapper(struct dsa_switch *ds, u16 bp_id)
  * @lag: LAG group to synchronize
  *
  * Finds the master (lowest-numbered member), redirects all member CTPs
- * to the LAG's dedicated firmware bridge port, configures the P-mapper
- * for hash distribution, and pushes the master's full bridge port
- * configuration (EVLAN, VF, portmap, learning) to the LAG bridge port.
+ * to the LAG's dedicated firmware bridge port, and pushes the master's
+ * full bridge port configuration (EVLAN, VF, portmap, learning and the
+ * P-mapper for hash distribution) to the LAG bridge port.
  */
 static int mxl862xx_lag_sync(struct dsa_switch *ds, const struct dsa_lag *lag)
 {
-	struct mxl862xx_bridge_port_config bp_cfg = {};
 	struct mxl862xx_priv *priv = ds->priv;
-	struct mxl862xx_pmapper pm = {};
 	struct dsa_port *dp;
 	int master, ret;
 	u16 lag_bp;
@@ -2616,26 +2635,9 @@ static int mxl862xx_lag_sync(struct dsa_switch *ds, const struct dsa_lag *lag)
 
 	/* Push the master's full config to the LAG bridge port so it
 	 * inherits the current bridge_id, EVLAN/VF blocks, portmap,
-	 * learning and flood settings.
+	 * learning, flood settings and P-mapper.
 	 */
-	ret = __mxl862xx_set_bridge_port(ds, master, lag_bp);
-	if (ret)
-		return ret;
-
-	/* Build P-mapper with active members */
-	mxl862xx_lag_build_pmapper(ds, lag, &pm);
-
-	/* Enable P-mapper in LAG mode on the LAG bridge port */
-	bp_cfg.bridge_port_id = cpu_to_le16(lag_bp);
-	bp_cfg.mask = cpu_to_le32(
-		MXL862XX_BRIDGE_PORT_CONFIG_MASK_EGRESS_CTP_MAPPING);
-	bp_cfg.dest_logical_port_id = master;
-	bp_cfg.pmapper_enable = 1;
-	bp_cfg.pmapper_mapping_mode =
-		cpu_to_le32(MXL862XX_PMAPPER_MAPPING_LAG);
-	bp_cfg.pmapper = pm;
-
-	return MXL862XX_API_WRITE(priv, MXL862XX_BRIDGEPORT_CONFIGSET, bp_cfg);
+	return __mxl862xx_set_bridge_port(ds, master, lag_bp);
 }
 
 static int mxl862xx_port_lag_join(struct dsa_switch *ds, int port,
