@@ -666,6 +666,8 @@ static int mxl862xx_cpu_bridge_port_id(struct dsa_switch *ds, int port)
 	return dsa_to_port(ds, port)->cpu_dp->index;
 }
 
+static int mxl862xx_set_cpu_vbp(struct dsa_switch *ds, int port);
+
 /**
  * mxl862xx_tag_8021q_disable_cpu_egress - Disable virtual bridge port egress EVLAN
  * @ds: DSA switch
@@ -676,18 +678,12 @@ static void mxl862xx_tag_8021q_disable_cpu_egress(struct dsa_switch *ds,
 {
 	struct mxl862xx_priv *priv = ds->priv;
 	struct mxl862xx_port *p = &priv->ports[port];
-	struct mxl862xx_bridge_port_config bp_cfg = {};
 
 	if (!p->bridge_port_cpu || !p->cpu_egress_evlan.allocated)
 		return;
 
-	/* Disable egress EVLAN on the virtual bridge port */
-	bp_cfg.bridge_port_id = cpu_to_le16(p->bridge_port_cpu);
-	bp_cfg.mask = cpu_to_le32(MXL862XX_BRIDGE_PORT_CONFIG_MASK_EGRESS_VLAN);
-	bp_cfg.egress_extended_vlan_enable = 0;
-	MXL862XX_API_WRITE(priv, MXL862XX_BRIDGEPORT_CONFIGSET, bp_cfg);
-
 	p->cpu_egress_evlan.in_use = false;
+	mxl862xx_set_cpu_vbp(ds, port);
 }
 
 /**
@@ -1595,11 +1591,13 @@ static int mxl862xx_configure_sp_tag_proto(struct dsa_switch *ds, int port,
  * Per-port host flood control is implemented via egress sub-meters on
  * the VBP.
  *
- * The bridge port map is written on every update rather than only at
- * allocation time. It contains just the user port the VBP belongs to,
- * and it is the path by which a CPU-originated frame reassigned onto
- * the VBP reaches the wire, so it must never be left to the firmware
- * to preserve across an unrelated field update.
+ * This is the only writer of a virtual bridge port. Every field the
+ * driver owns on the VBP is selected and written on every update: the
+ * firmware populates the unselected fields of a BRIDGEPORT_CONFIGSET
+ * request from a read-back of the entry, and that read-back returns an
+ * empty port map for virtual bridge ports. A partial update through any
+ * other mask therefore clears the map, which is the path by which a
+ * CPU-originated frame reassigned onto the VBP reaches the wire.
  *
  * This is intentionally separate from mxl862xx_set_bridge_port() because
  * the VBP and the physical bridge port are independent firmware entities:
@@ -1611,6 +1609,8 @@ static int mxl862xx_set_cpu_vbp(struct dsa_switch *ds, int port)
 	struct mxl862xx_bridge_port_config vbp_cfg = {};
 	struct mxl862xx_priv *priv = ds->priv;
 	struct mxl862xx_port *p = &priv->ports[port];
+	struct mxl862xx_evlan_block *blk = &p->cpu_egress_evlan;
+	struct dsa_port *cpu_dp = dsa_to_port(ds, port)->cpu_dp;
 	bool enable;
 	int i, idx;
 
@@ -1621,9 +1621,17 @@ static int mxl862xx_set_cpu_vbp(struct dsa_switch *ds, int port)
 	vbp_cfg.mask = cpu_to_le32(
 		MXL862XX_BRIDGE_PORT_CONFIG_MASK_BRIDGE_ID |
 		MXL862XX_BRIDGE_PORT_CONFIG_MASK_BRIDGE_PORT_MAP |
+		MXL862XX_BRIDGE_PORT_CONFIG_MASK_MC_SRC_MAC_LEARNING |
+		MXL862XX_BRIDGE_PORT_CONFIG_MASK_EGRESS_CTP_MAPPING |
+		MXL862XX_BRIDGE_PORT_CONFIG_MASK_EGRESS_VLAN |
 		MXL862XX_BRIDGE_PORT_CONFIG_MASK_EGRESS_SUB_METER);
 	vbp_cfg.bridge_id = cpu_to_le16(p->fid);
 	mxl862xx_fw_portmap_set_bit(vbp_cfg.bridge_port_map, port);
+	vbp_cfg.src_mac_learning_disable = 1;
+	vbp_cfg.dest_logical_port_id = cpu_dp->index;
+	vbp_cfg.egress_extended_vlan_enable = blk->in_use;
+	vbp_cfg.egress_extended_vlan_block_id = cpu_to_le16(blk->block_id);
+	vbp_cfg.egress_extended_vlan_block_size = cpu_to_le16(blk->n_active);
 
 	for (i = 0; i < ARRAY_SIZE(mxl862xx_flood_meters); i++) {
 		idx = mxl862xx_flood_meters[i];
@@ -2875,12 +2883,8 @@ static void mxl862xx_port_bridge_leave(struct dsa_switch *ds, int port,
 static int mxl862xx_setup_virtual_bridge_port(struct dsa_switch *ds, int port)
 {
 	struct mxl862xx_bridge_port_alloc bp_alloc = {};
-	struct mxl862xx_bridge_port_config bp_cfg = {};
 	struct mxl862xx_priv *priv = ds->priv;
-	struct dsa_port *cpu_dp;
 	int ret;
-
-	cpu_dp = dsa_to_port(ds, port)->cpu_dp;
 
 	ret = MXL862XX_API_READ(priv, MXL862XX_BRIDGEPORT_ALLOC, bp_alloc);
 	if (ret) {
@@ -2892,18 +2896,7 @@ static int mxl862xx_setup_virtual_bridge_port(struct dsa_switch *ds, int port)
 
 	priv->ports[port].bridge_port_cpu = le16_to_cpu(bp_alloc.bridge_port_id);
 
-	bp_cfg.bridge_port_id = bp_alloc.bridge_port_id;
-	bp_cfg.mask = cpu_to_le32(
-		MXL862XX_BRIDGE_PORT_CONFIG_MASK_BRIDGE_ID |
-		MXL862XX_BRIDGE_PORT_CONFIG_MASK_BRIDGE_PORT_MAP |
-		MXL862XX_BRIDGE_PORT_CONFIG_MASK_MC_SRC_MAC_LEARNING |
-		MXL862XX_BRIDGE_PORT_CONFIG_MASK_EGRESS_CTP_MAPPING);
-	bp_cfg.bridge_id = cpu_to_le16(priv->ports[port].fid);
-	bp_cfg.src_mac_learning_disable = 1;
-	bp_cfg.dest_logical_port_id = cpu_dp->index;
-	mxl862xx_fw_portmap_set_bit(bp_cfg.bridge_port_map, port);
-
-	ret = MXL862XX_API_WRITE(priv, MXL862XX_BRIDGEPORT_CONFIGSET, bp_cfg);
+	ret = mxl862xx_set_cpu_vbp(ds, port);
 	if (ret)
 		dev_err(ds->dev,
 			"failed to configure virtual bridge port %u for port %d: %pe\n",
@@ -2987,7 +2980,6 @@ static int mxl862xx_tag_8021q_program_cpu_egress(struct dsa_switch *ds,
 	struct mxl862xx_priv *priv = ds->priv;
 	struct mxl862xx_port *p = &priv->ports[port];
 	struct mxl862xx_evlan_block *blk = &p->cpu_egress_evlan;
-	struct mxl862xx_bridge_port_config bp_cfg = {};
 	int n_rules = ARRAY_SIZE(cpu_egress_tag_8021q);
 	int i, ret;
 
@@ -3006,14 +2998,7 @@ static int mxl862xx_tag_8021q_program_cpu_egress(struct dsa_switch *ds,
 	blk->n_active = n_rules;
 	blk->in_use = true;
 
-	/* Enable egress EVLAN on the virtual bridge port */
-	bp_cfg.bridge_port_id = cpu_to_le16(p->bridge_port_cpu);
-	bp_cfg.mask = cpu_to_le32(MXL862XX_BRIDGE_PORT_CONFIG_MASK_EGRESS_VLAN);
-	bp_cfg.egress_extended_vlan_enable = 1;
-	bp_cfg.egress_extended_vlan_block_id = cpu_to_le16(blk->block_id);
-	bp_cfg.egress_extended_vlan_block_size = cpu_to_le16(n_rules);
-
-	return MXL862XX_API_WRITE(priv, MXL862XX_BRIDGEPORT_CONFIGSET, bp_cfg);
+	return mxl862xx_set_cpu_vbp(ds, port);
 }
 
 /**
