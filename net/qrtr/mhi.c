@@ -127,20 +127,18 @@ static int qcom_mhi_qrtr_probe(struct mhi_device *mhi_dev,
 	if (rc)
 		return rc;
 
-	rc = qrtr_endpoint_register(&qdev->ep, QRTR_EP_NID_AUTO);
+	rc = qcom_mhi_qrtr_queue_dl_buffers(mhi_dev);
 	if (rc)
 		goto err_unprepare;
 
-	rc = qcom_mhi_qrtr_queue_dl_buffers(mhi_dev);
+	rc = qrtr_endpoint_register(&qdev->ep, QRTR_EP_NID_AUTO);
 	if (rc)
-		goto err_unregister;
+		goto err_unprepare;
 
 	dev_dbg(qdev->dev, "Qualcomm MHI QRTR driver probed\n");
 
 	return 0;
 
-err_unregister:
-	qrtr_endpoint_unregister(&qdev->ep);
 err_unprepare:
 	mhi_unprepare_from_transfer(mhi_dev);
 
