@@ -2675,11 +2675,14 @@ rx_done:
 		mtk_update_rx_cpu_idx(eth, ring);
 	}
 
-	eth->rx_packets += done;
-	eth->rx_bytes += bytes;
-	dim_update_sample(eth->rx_events, eth->rx_packets, eth->rx_bytes,
-			  &dim_sample);
-	net_dim(&eth->rx_dim, &dim_sample);
+	if (spin_trylock(&eth->dim_lock)) {
+		eth->rx_packets += done;
+		eth->rx_bytes += bytes;
+		dim_update_sample(eth->rx_events, eth->rx_packets,
+				  eth->rx_bytes, &dim_sample);
+		net_dim(&eth->rx_dim, &dim_sample);
+		spin_unlock(&eth->dim_lock);
+	}
 
 	if (xdp_flush)
 		xdp_do_flush();
