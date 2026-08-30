@@ -3658,6 +3658,18 @@ static u32 mtk_rss_indr_table(struct mtk_rss_params *rss_params, int index)
 	return val;
 }
 
+static void mtk_rss_params_init(struct mtk_eth *eth)
+{
+	struct mtk_rss_params *rss_params = &eth->rss_params;
+	int i;
+
+	netdev_rss_key_fill(rss_params->hash_key, MTK_RSS_HASH_KEYSIZE);
+
+	for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE; i++)
+		rss_params->indirection_table[i] =
+			ethtool_rxfh_indir_default(i, eth->soc->rss_num);
+}
+
 static int mtk_rss_init(struct mtk_eth *eth)
 {
 	const struct mtk_soc_data *soc = eth->soc;
@@ -3665,11 +3677,6 @@ static int mtk_rss_init(struct mtk_eth *eth)
 	struct mtk_rss_params *rss_params = &eth->rss_params;
 	u32 val;
 	int i;
-
-	netdev_rss_key_fill(rss_params->hash_key, MTK_RSS_HASH_KEYSIZE);
-
-	for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE; i++)
-		rss_params->indirection_table[i] = ethtool_rxfh_indir_default(i, eth->soc->rss_num);
 
 	if (soc->rx.desc_size == sizeof(struct mtk_rx_dma)) {
 		/* Set RSS rings to PSE modes */
@@ -6337,6 +6344,9 @@ static int mtk_probe(struct platform_device *pdev)
 	eth->msg_enable = netif_msg_init(mtk_msg_level, MTK_DEFAULT_MSG_ENABLE);
 	INIT_WORK(&eth->pending_work, mtk_pending_work);
 	INIT_WORK(&eth->rx_buf_len_work, mtk_rx_buf_len_work);
+
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSS))
+		mtk_rss_params_init(eth);
 
 	err = mtk_hw_init(eth, false);
 	if (err)
