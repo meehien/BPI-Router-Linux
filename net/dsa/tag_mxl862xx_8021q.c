@@ -41,6 +41,7 @@ static struct sk_buff *mxl862_8021q_rcv(struct sk_buff *skb,
 		net_warn_ratelimited("%s: dropped frame: src_port=%d switch_id=%d vid=%d vbid=%d\n",
 				     netdev->name, src_port, switch_id,
 				     vid, vbid);
+		kfree_skb(skb);
 		return NULL;
 	}
 
