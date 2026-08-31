@@ -1483,6 +1483,14 @@ static bool mtk_rx_get_desc(struct mtk_eth *eth, struct mtk_rx_dma_v2 *rxd,
 	if (!(rxd->rxd2 & RX_DMA_DONE))
 		return false;
 
+	/* Order the remaining descriptor words after the ownership word.
+	 * READ_ONCE() only constrains the compiler, and a control
+	 * dependency does not order subsequent loads on a weakly ordered
+	 * CPU, so without this the engine-written fields may be read from
+	 * before the engine filled them in.
+	 */
+	dma_rmb();
+
 	rxd->rxd1 = READ_ONCE(dma_rxd->rxd1);
 	rxd->rxd3 = READ_ONCE(dma_rxd->rxd3);
 	rxd->rxd4 = READ_ONCE(dma_rxd->rxd4);
