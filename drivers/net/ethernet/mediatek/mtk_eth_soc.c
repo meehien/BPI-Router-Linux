@@ -2308,8 +2308,17 @@ static int mtk_xdp_submit_frame(struct mtk_eth *eth, struct xdp_frame *xdpf,
 
 		index++;
 	}
-	/* store xdpf for cleanup */
-	htx_buf->data = xdpf;
+	/* Store xdpf on the job's last descriptor, not its first, for the
+	 * reason given in mtk_tx_map(): the QDMA asserts DDONE per
+	 * descriptor as it consumes that descriptor's buffer, and
+	 * mtk_poll_tx_qdma() reclaims in submission order, so a frame
+	 * attached to the head is returned to the page pool while the
+	 * fragment buffers behind it may still be queued for fetch.
+	 */
+	if (MTK_HAS_CAPS(soc->caps, MTK_QDMA))
+		tx_buf->data = xdpf;
+	else
+		htx_buf->data = xdpf;
 
 	if (!MTK_HAS_CAPS(soc->caps, MTK_QDMA)) {
 		struct mtk_tx_dma *txd_pdma = qdma_to_pdma(ring, txd);
