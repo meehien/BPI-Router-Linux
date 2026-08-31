@@ -2513,6 +2513,13 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
 
 	while (done < budget) {
 		unsigned int pktlen, *rxdcsum;
+
+		/* Each iteration must decide the descriptor's address bits
+		 * on its own: the release path below distinguishes "a new
+		 * buffer was mapped" from "keep the one already in the
+		 * descriptor" by testing this against DMA_MAPPING_ERROR.
+		 */
+		dma_addr = DMA_MAPPING_ERROR;
 		struct net_device *netdev;
 		u32 hash, reason;
 		int mac = 0;
