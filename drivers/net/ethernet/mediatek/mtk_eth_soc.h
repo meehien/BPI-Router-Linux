@@ -835,6 +835,14 @@ struct mtk_tx_dma_v2 {
 struct mtk_eth;
 struct mtk_mac;
 
+/* struct mtk_xdp_stats - per-CPU XDP counters
+ * @syncp:		sequence counter for the per-CPU set
+ *
+ * Updated from the ring NAPIs and from ndo_xdp_xmit, all of which run with
+ * softirqs disabled on the CPU that owns the set, so the only writer of a
+ * set is that CPU.  The u64 members must stay first and contiguous: the
+ * ethtool table indexes them by offset.
+ */
 struct mtk_xdp_stats {
 	u64 rx_xdp_redirect;
 	u64 rx_xdp_pass;
@@ -843,9 +851,11 @@ struct mtk_xdp_stats {
 	u64 rx_xdp_tx_errors;
 	u64 tx_xdp_xmit;
 	u64 tx_xdp_xmit_errors;
+	struct u64_stats_sync syncp;
 };
 
 /* struct mtk_hw_stats - the structure that holds the traffic statistics.
+ * @xdp_stats:		per-CPU XDP counters, summed on read
  * @stats_lock:		make sure that stats operations are atomic
  * @reg_offset:		the status register offset of the SoC
  * @syncp:		the refcount
@@ -868,7 +878,7 @@ struct mtk_hw_stats {
 	u64 rx_checksum_errors;
 	u64 rx_flow_control_packets;
 
-	struct mtk_xdp_stats	xdp_stats;
+	struct mtk_xdp_stats __percpu *xdp_stats;
 
 	spinlock_t		stats_lock;
 	u32			reg_offset;
