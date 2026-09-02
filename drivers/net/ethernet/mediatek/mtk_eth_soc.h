@@ -1156,6 +1156,10 @@ struct mtk_napi {
 	struct napi_struct	napi;
 	struct mtk_eth		*eth;
 	struct mtk_rx_ring	*rx_ring;
+	/* Net DIM RX samples, one writer per ring (see mtk_dim_rx_sample) */
+	u32			rx_events;
+	u32			rx_packets;
+	u32			rx_bytes;
 };
 
 enum mkt_eth_capabilities {
@@ -1531,9 +1535,6 @@ struct mtk_soc_data {
  * @rx_ring_qdma:	Pointer to the memory holding info about the QDMA RX ring
  * @tx_napi:		The TX NAPI struct
  * @rx_napi:		The RX NAPI struct
- * @rx_events:		Net DIM RX event counter
- * @rx_packets:		Net DIM RX packet counter
- * @rx_bytes:		Net DIM RX byte counter
  * @rx_dim:		Net DIM RX context
  * @tx_events:		Net DIM TX event counter
  * @tx_packets:		Net DIM TX packet counter
@@ -1598,9 +1599,6 @@ struct mtk_eth {
 	spinlock_t			dim_lock;
 
 	u32				rx_buf_len;
-	u32				rx_events;
-	u32				rx_packets;
-	u32				rx_bytes;
 	struct dim			rx_dim;
 
 	u32				tx_events;
