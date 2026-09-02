@@ -49,8 +49,7 @@ MODULE_PARM_DESC(qtx_sch_guard,
 			      offsetof(struct mtk_hw_stats, x) / sizeof(u64) }
 
 #define MTK_ETHTOOL_XDP_STAT(x) { #x, \
-				  offsetof(struct mtk_hw_stats, xdp_stats.x) / \
-				  sizeof(u64) }
+				  offsetof(struct mtk_xdp_stats, x) / sizeof(u64) }
 
 static const struct mtk_reg_map mtk_reg_map = {
 	.tx_irq_mask		= 0x1a1c,
@@ -277,6 +276,9 @@ static const struct mtk_ethtool_stats {
 	MTK_ETHTOOL_STAT(rx_long_errors),
 	MTK_ETHTOOL_STAT(rx_checksum_errors),
 	MTK_ETHTOOL_STAT(rx_flow_control_packets),
+};
+
+static const struct mtk_ethtool_stats mtk_ethtool_xdp_stats[] = {
 	MTK_ETHTOOL_XDP_STAT(rx_xdp_redirect),
 	MTK_ETHTOOL_XDP_STAT(rx_xdp_pass),
 	MTK_ETHTOOL_XDP_STAT(rx_xdp_drop),
@@ -2380,7 +2382,7 @@ static int mtk_xdp_xmit(struct net_device *dev, int num_frame,
 			struct xdp_frame **frames, u32 flags)
 {
 	struct mtk_mac *mac = netdev_priv(dev);
-	struct mtk_hw_stats *hw_stats = mac->hw_stats;
+	struct mtk_xdp_stats *xdp_stats;
 	struct mtk_eth *eth = mac->hw;
 	int i, nxmit = 0;
 
@@ -2393,10 +2395,11 @@ static int mtk_xdp_xmit(struct net_device *dev, int num_frame,
 		nxmit++;
 	}
 
-	u64_stats_update_begin(&hw_stats->syncp);
-	hw_stats->xdp_stats.tx_xdp_xmit += nxmit;
-	hw_stats->xdp_stats.tx_xdp_xmit_errors += num_frame - nxmit;
-	u64_stats_update_end(&hw_stats->syncp);
+	xdp_stats = this_cpu_ptr(mac->hw_stats->xdp_stats);
+	u64_stats_update_begin(&xdp_stats->syncp);
+	xdp_stats->tx_xdp_xmit += nxmit;
+	xdp_stats->tx_xdp_xmit_errors += num_frame - nxmit;
+	u64_stats_update_end(&xdp_stats->syncp);
 
 	return nxmit;
 }
@@ -2405,8 +2408,8 @@ static u32 mtk_xdp_run(struct mtk_eth *eth, struct mtk_rx_ring *ring,
 		       struct xdp_buff *xdp, struct net_device *dev)
 {
 	struct mtk_mac *mac = netdev_priv(dev);
-	struct mtk_hw_stats *hw_stats = mac->hw_stats;
-	u64 *count = &hw_stats->xdp_stats.rx_xdp_drop;
+	struct mtk_xdp_stats *xdp_stats = this_cpu_ptr(mac->hw_stats->xdp_stats);
+	u64 *count = &xdp_stats->rx_xdp_drop;
 	struct bpf_prog *prog;
 	u32 act = XDP_PASS;
 
@@ -2419,7 +2422,7 @@ static u32 mtk_xdp_run(struct mtk_eth *eth, struct mtk_rx_ring *ring,
 	act = bpf_prog_run_xdp(prog, xdp);
 	switch (act) {
 	case XDP_PASS:
-		count = &hw_stats->xdp_stats.rx_xdp_pass;
+		count = &xdp_stats->rx_xdp_pass;
 		goto update_stats;
 	case XDP_REDIRECT:
 		if (unlikely(xdp_do_redirect(dev, xdp, prog))) {
@@ -2427,18 +2430,18 @@ static u32 mtk_xdp_run(struct mtk_eth *eth, struct mtk_rx_ring *ring,
 			break;
 		}
 
-		count = &hw_stats->xdp_stats.rx_xdp_redirect;
+		count = &xdp_stats->rx_xdp_redirect;
 		goto update_stats;
 	case XDP_TX: {
 		struct xdp_frame *xdpf = xdp_convert_buff_to_frame(xdp);
 
 		if (!xdpf || mtk_xdp_submit_frame(eth, xdpf, dev, false)) {
-			count = &hw_stats->xdp_stats.rx_xdp_tx_errors;
+			count = &xdp_stats->rx_xdp_tx_errors;
 			act = XDP_DROP;
 			break;
 		}
 
-		count = &hw_stats->xdp_stats.rx_xdp_tx;
+		count = &xdp_stats->rx_xdp_tx;
 		goto update_stats;
 	}
 	default:
@@ -2455,9 +2458,9 @@ static u32 mtk_xdp_run(struct mtk_eth *eth, struct mtk_rx_ring *ring,
 				virt_to_head_page(xdp->data), true);
 
 update_stats:
-	u64_stats_update_begin(&hw_stats->syncp);
+	u64_stats_update_begin(&xdp_stats->syncp);
 	*count = *count + 1;
-	u64_stats_update_end(&hw_stats->syncp);
+	u64_stats_update_end(&xdp_stats->syncp);
 out:
 	rcu_read_unlock();
 
@@ -5484,7 +5487,8 @@ static void mtk_get_drvinfo(struct net_device *dev,
 
 	strscpy(info->driver, mac->hw->dev->driver->name, sizeof(info->driver));
 	strscpy(info->bus_info, dev_name(mac->hw->dev), sizeof(info->bus_info));
-	info->n_stats = ARRAY_SIZE(mtk_ethtool_stats);
+	info->n_stats = ARRAY_SIZE(mtk_ethtool_stats) +
+			ARRAY_SIZE(mtk_ethtool_xdp_stats);
 }
 
 static u32 mtk_get_msglevel(struct net_device *dev)
@@ -5524,6 +5528,8 @@ static void mtk_get_strings(struct net_device *dev, u32 stringset, u8 *data)
 
 		for (i = 0; i < ARRAY_SIZE(mtk_ethtool_stats); i++)
 			ethtool_puts(&data, mtk_ethtool_stats[i].str);
+		for (i = 0; i < ARRAY_SIZE(mtk_ethtool_xdp_stats); i++)
+			ethtool_puts(&data, mtk_ethtool_xdp_stats[i].str);
 		if (mtk_page_pool_enabled(mac->hw))
 			page_pool_ethtool_stats_get_strings(data);
 		break;
@@ -5541,7 +5547,8 @@ static int mtk_get_sset_count(struct net_device *dev, int sset)
 {
 	switch (sset) {
 	case ETH_SS_STATS: {
-		int count = ARRAY_SIZE(mtk_ethtool_stats);
+		int count = ARRAY_SIZE(mtk_ethtool_stats) +
+			    ARRAY_SIZE(mtk_ethtool_xdp_stats);
 		struct mtk_mac *mac = netdev_priv(dev);
 
 		if (mtk_page_pool_enabled(mac->hw))
@@ -5571,6 +5578,36 @@ static void mtk_ethtool_pp_stats(struct mtk_eth *eth, u64 *data)
 	page_pool_ethtool_stats_get(data, &stats);
 }
 
+static u64 *mtk_ethtool_xdp_stats_get(struct mtk_hw_stats *hw_stats,
+				      u64 *data)
+{
+	u64 sum[ARRAY_SIZE(mtk_ethtool_xdp_stats)] = {};
+	int i, cpu;
+
+	for_each_possible_cpu(cpu) {
+		const struct mtk_xdp_stats *xdp_stats;
+		u64 cur[ARRAY_SIZE(sum)];
+		const u64 *src;
+		unsigned int start;
+
+		xdp_stats = per_cpu_ptr(hw_stats->xdp_stats, cpu);
+		src = (const u64 *)xdp_stats;
+		do {
+			start = u64_stats_fetch_begin(&xdp_stats->syncp);
+			for (i = 0; i < ARRAY_SIZE(sum); i++)
+				cur[i] = src[mtk_ethtool_xdp_stats[i].offset];
+		} while (u64_stats_fetch_retry(&xdp_stats->syncp, start));
+
+		for (i = 0; i < ARRAY_SIZE(sum); i++)
+			sum[i] += cur[i];
+	}
+
+	for (i = 0; i < ARRAY_SIZE(sum); i++)
+		*data++ = sum[i];
+
+	return data;
+}
+
 static void mtk_get_ethtool_stats(struct net_device *dev,
 				  struct ethtool_stats *stats, u64 *data)
 {
@@ -5598,6 +5635,7 @@ static void mtk_get_ethtool_stats(struct net_device *dev,
 
 		for (i = 0; i < ARRAY_SIZE(mtk_ethtool_stats); i++)
 			*data_dst++ = *(data_src + mtk_ethtool_stats[i].offset);
+		data_dst = mtk_ethtool_xdp_stats_get(hwstats, data_dst);
 		if (mtk_page_pool_enabled(mac->hw))
 			mtk_ethtool_pp_stats(mac->hw, data_dst);
 	} while (u64_stats_fetch_retry(&hwstats->syncp, start));
@@ -5907,7 +5945,7 @@ static int mtk_add_mac(struct mtk_eth *eth, struct device_node *np)
 	const __be32 *_id = of_get_property(np, "reg", NULL);
 	phy_interface_t phy_mode;
 	struct phylink *phylink;
-	int id, err, i;
+	int id, err, i, cpu;
 	struct mtk_mac *mac;
 	unsigned int sid;
 	int txqs = 1;
@@ -5967,6 +6005,17 @@ static int mtk_add_mac(struct mtk_eth *eth, struct device_node *np)
 	}
 	spin_lock_init(&mac->hw_stats->stats_lock);
 	u64_stats_init(&mac->hw_stats->syncp);
+
+	mac->hw_stats->xdp_stats = devm_alloc_percpu(eth->dev,
+						     struct mtk_xdp_stats);
+	if (!mac->hw_stats->xdp_stats) {
+		dev_err(eth->dev, "failed to allocate xdp counter memory\n");
+		err = -ENOMEM;
+		goto free_netdev;
+	}
+	for_each_possible_cpu(cpu)
+		u64_stats_init(&per_cpu_ptr(mac->hw_stats->xdp_stats,
+					    cpu)->syncp);
 
 	if (mtk_is_netsys_v3_or_greater(eth))
 		mac->hw_stats->reg_offset = id * 0x80;
