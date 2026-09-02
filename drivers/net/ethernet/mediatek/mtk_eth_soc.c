@@ -2450,6 +2450,31 @@ out:
 	return act;
 }
 
+/* One delay-interrupt register moderates every RX ring (mtk_dim_rx() writes
+ * pdma.rx_delay_irq once, for all of them), so the RX DIM instance is fed the
+ * aggregate of the per-ring samples.  Each ring's counters have a single
+ * writer -- its NAPI for packets and bytes, its hardirq for events -- and are
+ * aligned u32s, so a concurrent reader sees either the old or the new value
+ * and every one of them is monotonic.  Two samples taken in sequence under
+ * dim_lock therefore never see the sum step backwards, which is all the
+ * modular arithmetic in dim_calc_stats() requires.
+ */
+static void mtk_dim_rx_sample(struct mtk_eth *eth, struct dim_sample *sample)
+{
+	u32 events = 0, packets = 0, bytes = 0;
+	int i;
+
+	for (i = 0; i < MTK_RX_NAPI_NUM; i++) {
+		const struct mtk_napi *rx_napi = &eth->rx_napi[i];
+
+		events += READ_ONCE(rx_napi->rx_events);
+		packets += READ_ONCE(rx_napi->rx_packets);
+		bytes += READ_ONCE(rx_napi->rx_bytes);
+	}
+
+	dim_update_sample(events, packets, bytes, sample);
+}
+
 static int mtk_poll_rx(struct napi_struct *napi, int budget,
 		       struct mtk_eth *eth)
 {
@@ -2675,11 +2700,11 @@ rx_done:
 		mtk_update_rx_cpu_idx(eth, ring);
 	}
 
+	WRITE_ONCE(rx_napi->rx_packets, rx_napi->rx_packets + done);
+	WRITE_ONCE(rx_napi->rx_bytes, rx_napi->rx_bytes + bytes);
+
 	if (spin_trylock(&eth->dim_lock)) {
-		eth->rx_packets += done;
-		eth->rx_bytes += bytes;
-		dim_update_sample(eth->rx_events, eth->rx_packets,
-				  eth->rx_bytes, &dim_sample);
+		mtk_dim_rx_sample(eth, &dim_sample);
 		net_dim(&eth->rx_dim, &dim_sample);
 		spin_unlock(&eth->dim_lock);
 	}
@@ -4014,7 +4039,7 @@ static irqreturn_t mtk_handle_irq_rx(int irq, void *priv)
 	struct mtk_eth *eth = rx_napi->eth;
 	struct mtk_rx_ring *ring = rx_napi->rx_ring;
 
-	eth->rx_events++;
+	WRITE_ONCE(rx_napi->rx_events, rx_napi->rx_events + 1);
 	if (unlikely(!(mtk_r32(eth, eth->soc->reg_map->pdma.irq_status) &
 		       mtk_r32(eth, eth->soc->reg_map->pdma.irq_mask) &
 		       MTK_RX_DONE_INT(eth, ring->ring_no))))
