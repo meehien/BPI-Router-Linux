@@ -5249,8 +5249,14 @@ static void mtk_rx_buf_len_work(struct work_struct *work)
 
 	clear_bit(MTK_RESETTING, &eth->state);
 
-	for_each_set_bit(i, &running, MTK_MAX_DEVS)
-		netif_tx_wake_all_queues(eth->netdev[i]);
+	for_each_set_bit(i, &running, MTK_MAX_DEVS) {
+		struct net_device *dev = eth->netdev[i];
+
+		if (eth->hwlro && mtk_hwlro_active(dev))
+			mtk_hwlro_netdev_enable(dev);
+
+		netif_tx_wake_all_queues(dev);
+	}
 
 out:
 	rtnl_unlock();
