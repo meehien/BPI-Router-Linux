@@ -2607,8 +2607,11 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
 			break;
 	}
 
-	if (i == 10)
+	if (i == 10) {
 		dev_err(dev->mt76.dev, "chip full reset failed\n");
+		set_bit(MT76_MCU_RESET, &dev->mphy.state);
+		wake_up(&dev->mt76.mcu.wait);
+	}
 
 	if (dev->rdd2_phy)
 		cfg80211_background_cac_abort(dev->rdd2_phy->mt76->hw->wiphy);
