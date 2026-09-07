@@ -2334,7 +2334,7 @@ mt7996_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		clear_bit(tid, &msta->deflink.wcid.ampdu_state);
 		mt7996_sta_ba_update(&msta->ba_tx_mask, msta->ba_tx, params,
 				     false);
-		ret = mt7996_mcu_add_tx_ba(dev, params, vif, links, false);
+		mt7996_mcu_add_tx_ba(dev, params, vif, links, false);
 		break;
 	case IEEE80211_AMPDU_TX_START:
 		set_bit(tid, &msta->deflink.wcid.ampdu_state);
@@ -2345,7 +2345,7 @@ mt7996_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		clear_bit(tid, &msta->deflink.wcid.ampdu_state);
 		mt7996_sta_ba_update(&msta->ba_tx_mask, msta->ba_tx, params,
 				     false);
-		ret = mt7996_mcu_add_tx_ba(dev, params, vif, links, false);
+		mt7996_mcu_add_tx_ba(dev, params, vif, links, false);
 		ieee80211_stop_tx_ba_cb_irqsafe(vif, sta->addr, tid);
 		break;
 	}
