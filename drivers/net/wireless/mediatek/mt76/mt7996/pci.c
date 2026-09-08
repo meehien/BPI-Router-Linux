@@ -262,6 +262,18 @@ static void mt7996_pci_remove(struct pci_dev *pdev)
 	mt7996_unregister_device(dev);
 }
 
+static void mt7996_pci_shutdown(struct pci_dev *pdev)
+{
+	struct mt76_dev *mdev = pci_get_drvdata(pdev);
+	struct mt7996_dev *dev;
+
+	if (!mdev)
+		return;
+
+	dev = container_of(mdev, struct mt7996_dev, mt76);
+	mt7996_mac_shutdown(dev);
+}
+
 static void mt7996_pci_mark_removed(struct mt76_dev *mdev)
 {
 	/* Flag the device gone so every liveness check - including
@@ -467,6 +479,7 @@ struct pci_driver mt7996_pci_driver = {
 	.id_table	= mt7996_pci_device_table,
 	.probe		= mt7996_pci_probe,
 	.remove		= mt7996_pci_remove,
+	.shutdown	= mt7996_pci_shutdown,
 	.err_handler	= &mt7996_pci_err_handler,
 };
 
