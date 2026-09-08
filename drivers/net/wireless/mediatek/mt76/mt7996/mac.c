@@ -2603,6 +2603,12 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
 
 	mutex_lock(&dev->mt76.mutex);
 	for (i = 0; i < 10; i++) {
+		if (mt7996_dev_gone(dev)) {
+			set_bit(MT76_MCU_RESET, &dev->mphy.state);
+			wake_up(&dev->mt76.mcu.wait);
+			break;
+		}
+
 		if (!mt7996_mac_restart(dev))
 			break;
 	}
@@ -2923,6 +2929,68 @@ skip_memdump:
 	mt7996_coredump_submit(dev);
 skip_coredump:
 	queue_work(dev->mt76.wq, &dev->reset_work);
+}
+
+/* PCI .shutdown: called before the host bridge asserts PERST# for a
+ * reboot.  A chip that is being recovered when the reboot starts loses
+ * its PCIe identity across PERST# and comes back as 14c3:6639, which no
+ * driver claims.  Stop the recovery machinery so that no reset attempt
+ * is in flight at PERST#, and if the chip was mid-recovery, put it back
+ * into the state it is known to survive a reboot from: freshly loaded
+ * firmware with no band running.
+ */
+void mt7996_mac_shutdown(struct mt7996_dev *dev)
+{
+	struct mt76_dev *mdev = &dev->mt76;
+	struct mt7996_phy *phy;
+	bool recovering;
+	int ret;
+
+	if (!dev->recovery.hw_init_done)
+		return;
+
+	recovering = dev->recovery.restart ||
+		     work_busy(&dev->reset_work) ||
+		     test_bit(MT76_MCU_RESET, &dev->mphy.state);
+
+	/* mt7996_dev_gone() now short-circuits the reset worker and the
+	 * interrupt path, and every MCU waiter fails at once instead of
+	 * sleeping to its timeout.
+	 */
+	set_bit(MT76_REMOVED, &dev->mphy.state);
+	set_bit(MT76_MCU_RESET, &dev->mphy.state);
+	wake_up(&mdev->mcu.wait);
+
+	cancel_work_sync(&dev->dump_work);
+	cancel_work_sync(&dev->reset_work);
+	cancel_work_sync(&dev->wed_rro.work);
+	mt7996_for_each_phy(dev, phy)
+		cancel_delayed_work_sync(&phy->mt76->mac_work);
+
+	if (!recovering)
+		return;
+
+	dev_info(mdev->dev, "chip was mid-recovery, restarting it before reboot\n");
+
+	/* With MT76_STATE_RUNNING clear on every band mt7996_mac_restart()
+	 * stops after the firmware, EEPROM, MAC and TXBF init and does not
+	 * run mt7996_run() on any band, so no CHANNEL_SWITCH is sent to the
+	 * fresh firmware.
+	 */
+	mutex_lock(&mdev->mutex);
+	mt7996_for_each_phy(dev, phy)
+		clear_bit(MT76_STATE_RUNNING, &phy->mt76->state);
+	ret = mt7996_mac_restart(dev);
+	set_bit(MT76_MCU_RESET, &dev->mphy.state);
+	wake_up(&mdev->mcu.wait);
+	mutex_unlock(&mdev->mutex);
+
+	cancel_work_sync(&dev->reset_work);
+
+	if (ret)
+		dev_err(mdev->dev, "chip restart before reboot failed: %d\n", ret);
+	else
+		dev_info(mdev->dev, "chip restart before reboot done\n");
 }
 
 void mt7996_reset(struct mt7996_dev *dev)
