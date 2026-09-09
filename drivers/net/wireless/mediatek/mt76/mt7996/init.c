@@ -801,8 +801,20 @@ error:
 static void
 mt7996_unregister_phy(struct mt7996_phy *phy)
 {
-	if (phy)
-		mt7996_unregister_thermal(phy);
+	if (!phy)
+		return;
+
+	mt7996_unregister_thermal(phy);
+
+	/* Every band registers its own LED classdev from mt76_register_phy(),
+	 * but only the primary phy is cleaned up by mt76_unregister_device().
+	 * mt76_unregister_phy() cannot be used here: it would call
+	 * ieee80211_unregister_hw() on the hw all bands share, and clear
+	 * dev->phys[] while mt76_dma_cleanup() still needs it.
+	 */
+	if (IS_ENABLED(CONFIG_MT76_LEDS) &&
+	    test_bit(MT76_STATE_REGISTERED, &phy->mt76->state))
+		mt76_led_cleanup(phy->mt76);
 }
 
 static void mt7996_init_work(struct work_struct *work)
