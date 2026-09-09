@@ -264,13 +264,14 @@ static int mt76_led_init(struct mt76_phy *phy)
 	return led_classdev_register(dev->dev, &phy->leds.cdev);
 }
 
-static void mt76_led_cleanup(struct mt76_phy *phy)
+void mt76_led_cleanup(struct mt76_phy *phy)
 {
 	if (!mt76_led_has_ops(phy))
 		return;
 
 	led_classdev_unregister(&phy->leds.cdev);
 }
+EXPORT_SYMBOL_GPL(mt76_led_cleanup);
 
 static void mt76_init_stream_cap(struct mt76_phy *phy,
 				 struct ieee80211_supported_band *sband,
