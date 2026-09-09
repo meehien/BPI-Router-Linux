@@ -2354,6 +2354,14 @@ void mt7996_tx_token_put(struct mt7996_dev *dev)
 		mt7996_txwi_free(dev, txwi, NULL, NULL, NULL);
 		dev->mt76.token_count--;
 	}
+
+	/* Nothing is in flight any more, so no TXFREE event will arrive to
+	 * run the mt76_token_release() path that clears the flow control
+	 * latch.  Release it here; otherwise a reset taken while the pool
+	 * was over the threshold leaves q->blocked set on every band with
+	 * an empty pool, and no frame can be submitted again.
+	 */
+	__mt76_set_tx_blocked(&dev->mt76, false);
 	spin_unlock_bh(&dev->mt76.token_lock);
 	idr_destroy(&dev->mt76.token);
 
