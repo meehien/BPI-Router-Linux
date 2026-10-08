@@ -3462,16 +3462,6 @@ static int __mtk_hwlro_get_ipaddr_idx(struct net_device *dev, u32 ip4dst)
 	return -ENOENT;
 }
 
-static int mtk_hwlro_get_ipaddr_idx(struct net_device *dev, u32 ip4dst)
-{
-	int hwlro_idx = __mtk_hwlro_get_ipaddr_idx(dev, ip4dst);
-
-	if (hwlro_idx < 0)
-		netdev_warn(dev, "DIP address is not exist!\n");
-
-	return hwlro_idx;
-}
-
 #define MTK_PRIV_FLAG_HWLRO	BIT(0)
 
 static const char mtk_priv_flags_strings[][ETH_GSTRING_LEN] = {
@@ -3532,14 +3522,17 @@ static int mtk_hwlro_del_ipaddr(struct net_device *dev,
 		return -EINVAL;
 
 	ip4dst = mac->hwlro_ip[fsp->location];
-	hwlro_idx = mtk_hwlro_get_ipaddr_idx(dev, ip4dst);
-	if (hwlro_idx < 0)
-		return hwlro_idx;
+	if (!ip4dst)
+		return -ENOENT;
+
+	/* an inert rule holds no slot */
+	hwlro_idx = __mtk_hwlro_get_ipaddr_idx(dev, ip4dst);
 
 	mac->hwlro_ip[fsp->location] = 0;
 	mac->hwlro_ip_cnt = mtk_hwlro_get_ip_cnt(mac);
 
-	mtk_hwlro_inval_ipaddr(eth, hwlro_idx);
+	if (hwlro_idx >= 0)
+		mtk_hwlro_inval_ipaddr(eth, hwlro_idx);
 
 	return 0;
 }
