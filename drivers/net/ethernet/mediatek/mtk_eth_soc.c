@@ -3486,8 +3486,8 @@ static int mtk_hwlro_add_ipaddr(struct net_device *dev,
 		(struct ethtool_rx_flow_spec *)&cmd->fs;
 	struct mtk_mac *mac = netdev_priv(dev);
 	struct mtk_eth *eth = mac->hw;
-	int hwlro_idx;
-	u32 ip4dst;
+	int hwlro_idx, old_idx, i;
+	u32 ip4dst, old;
 
 	if ((fsp->flow_type != TCP_V4_FLOW) ||
 	    (!fsp->h_u.tcp_ip4_spec.ip4dst) ||
@@ -3495,9 +3495,27 @@ static int mtk_hwlro_add_ipaddr(struct net_device *dev,
 		return -EINVAL;
 
 	ip4dst = ntohl(fsp->h_u.tcp_ip4_spec.ip4dst);
+	old = mac->hwlro_ip[fsp->location];
+	if (old == ip4dst)
+		return 0;
+
+	/* the DIP registers only show armed rules; inert ones are here */
+	for (i = 0; i < MTK_MAX_LRO_IP_CNT; i++) {
+		if (i != fsp->location && mac->hwlro_ip[i] == ip4dst)
+			return -EEXIST;
+	}
+
+	/* a rule being replaced gives its slot back first */
+	old_idx = old ? __mtk_hwlro_get_ipaddr_idx(dev, old) : -ENOENT;
+	if (old_idx >= 0)
+		mtk_hwlro_inval_ipaddr(eth, old_idx);
+
 	hwlro_idx = mtk_hwlro_add_ipaddr_idx(dev, ip4dst);
-	if (hwlro_idx < 0)
+	if (hwlro_idx < 0) {
+		if (old_idx >= 0)
+			mtk_hwlro_val_ipaddr(eth, old_idx, old);
 		return hwlro_idx;
+	}
 
 	mac->hwlro_ip[fsp->location] = ip4dst;
 	mac->hwlro_ip_cnt = mtk_hwlro_get_ip_cnt(mac);
