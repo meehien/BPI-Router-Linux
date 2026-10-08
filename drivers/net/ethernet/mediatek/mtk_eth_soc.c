@@ -3583,16 +3583,15 @@ static void mtk_hwlro_netdev_disable(struct net_device *dev)
 		if (mac->hwlro_ip[i] == 0)
 			continue;
 
-		hwlro_idx = mtk_hwlro_get_ipaddr_idx(dev, mac->hwlro_ip[i]);
+		/* the rule stays stored and inert; only its slot goes back.
+		 * A rule that was never armed holds no slot.
+		 */
+		hwlro_idx = __mtk_hwlro_get_ipaddr_idx(dev, mac->hwlro_ip[i]);
 		if (hwlro_idx < 0)
 			continue;
 
-		mac->hwlro_ip[i] = 0;
-
 		mtk_hwlro_inval_ipaddr(eth, hwlro_idx);
 	}
-
-	mac->hwlro_ip_cnt = 0;
 }
 
 static int mtk_hwlro_get_fdir_entry(struct net_device *dev,
