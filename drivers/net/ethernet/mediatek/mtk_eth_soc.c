@@ -5520,10 +5520,13 @@ static u32 mtk_get_rx_ring_count(struct net_device *dev)
 	struct mtk_mac *mac = netdev_priv(dev);
 	struct mtk_eth *eth = mac->hw;
 
-	if (dev->hw_features & NETIF_F_LRO)
-		return MTK_MAX_RX_RING_NUM;
-	else if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSS))
+	/* the RSS indirection table has two bits per entry, so with RSS the
+	 * answer has to be the RSS ring count even when the LRO rings exist
+	 */
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSS))
 		return MTK_RX_RSS_NUM(eth);
+	else if (dev->hw_features & NETIF_F_LRO)
+		return MTK_MAX_RX_RING_NUM;
 
 	return 0;
 }
