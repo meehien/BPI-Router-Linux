@@ -5737,6 +5737,7 @@ static int mtk_set_rxfh(struct net_device *dev, struct ethtool_rxfh_param *rxfh,
 	struct mtk_eth *eth = mac->hw;
 	struct mtk_rss_params *rss_params = &eth->rss_params;
 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+	u32 val;
 	int i;
 
 	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_RSS))
@@ -5745,6 +5746,15 @@ static int mtk_set_rxfh(struct net_device *dev, struct ethtool_rxfh_param *rxfh,
 	if (rxfh->hfunc != ETH_RSS_HASH_NO_CHANGE &&
 	    rxfh->hfunc != ETH_RSS_HASH_TOP)
 		return -EOPNOTSUPP;
+
+	if (!rxfh->key && !rxfh->indir)
+		return 0;
+
+	/* Pause, as mtk_rss_init() and mtk_rss_uninit() do around every
+	 * other change to the hash engine's configuration
+	 */
+	val = mtk_r32(eth, reg_map->pdma.rss_glo_cfg);
+	mtk_w32(eth, val | MTK_RSS_CFG_REQ, reg_map->pdma.rss_glo_cfg);
 
 	if (rxfh->key) {
 		memcpy(rss_params->hash_key, rxfh->key,
@@ -5761,6 +5771,9 @@ static int mtk_set_rxfh(struct net_device *dev, struct ethtool_rxfh_param *rxfh,
 			mtk_w32(eth, mtk_rss_indr_table(rss_params, i),
 				MTK_RSS_INDR_TABLE_DW(reg_map, i));
 	}
+
+	/* Release pause */
+	mtk_w32(eth, val & ~MTK_RSS_CFG_REQ, reg_map->pdma.rss_glo_cfg);
 
 	return 0;
 }
