@@ -3554,7 +3554,13 @@ static void mtk_hwlro_netdev_enable(struct net_device *dev)
 		if (mac->hwlro_ip[i] == 0)
 			continue;
 
-		hwlro_idx = mtk_hwlro_get_ipaddr_idx(dev, mac->hwlro_ip[i]);
+		/* the address is only already in a DIP slot if the rule was
+		 * live when it was stored; a rule stored while LRO was off
+		 * needs a slot allocated for it now
+		 */
+		hwlro_idx = __mtk_hwlro_get_ipaddr_idx(dev, mac->hwlro_ip[i]);
+		if (hwlro_idx < 0)
+			hwlro_idx = mtk_hwlro_add_ipaddr_idx(dev, mac->hwlro_ip[i]);
 		if (hwlro_idx < 0)
 			continue;
 
@@ -3572,13 +3578,7 @@ static void mtk_hwlro_netdev_disable(struct net_device *dev)
 		if (mac->hwlro_ip[i] == 0)
 			continue;
 
-		/* the address is only already in a DIP slot if the rule was
-		 * live when it was stored; a rule stored while LRO was off
-		 * needs a slot allocated for it now
-		 */
-		hwlro_idx = __mtk_hwlro_get_ipaddr_idx(dev, mac->hwlro_ip[i]);
-		if (hwlro_idx < 0)
-			hwlro_idx = mtk_hwlro_add_ipaddr_idx(dev, mac->hwlro_ip[i]);
+		hwlro_idx = mtk_hwlro_get_ipaddr_idx(dev, mac->hwlro_ip[i]);
 		if (hwlro_idx < 0)
 			continue;
 
