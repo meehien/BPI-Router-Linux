@@ -2090,6 +2090,15 @@ ieee80211_rx_h_decrypt(struct ieee80211_rx_data *rx)
 		    (status->flag & RX_FLAG_IV_STRIPPED))
 			return RX_CONTINUE;
 
+		/*
+		 * An AP holds the BIGTK of its own links alone. The Beacon of
+		 * another BSS goes on unverified to ieee80211_rx_h_mgmt_check(),
+		 * which reports it as an OBSS Beacon.
+		 */
+		if (rx->sdata->vif.type == NL80211_IFTYPE_AP &&
+		    !ieee80211_is_our_addr(rx->sdata, hdr->addr2, NULL))
+			return RX_CONTINUE;
+
 		if (mmie_keyidx < NUM_DEFAULT_KEYS + NUM_DEFAULT_MGMT_KEYS ||
 		    mmie_keyidx >= NUM_DEFAULT_KEYS + NUM_DEFAULT_MGMT_KEYS +
 				   NUM_DEFAULT_BEACON_KEYS) {
