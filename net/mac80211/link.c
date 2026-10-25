@@ -247,6 +247,9 @@ static void ieee80211_tear_down_links(struct ieee80211_sub_if_data *sdata,
 	LIST_HEAD(keys);
 	unsigned int link_id;
 
+	if (!mask)
+		return;
+
 	for (link_id = 0; link_id < IEEE80211_MLD_MAX_NUM_LINKS; link_id++) {
 		if (!(mask & BIT(link_id)))
 			continue;
