@@ -2939,7 +2939,7 @@ skip_coredump:
  * into the state it is known to survive a reboot from: freshly loaded
  * firmware with no band running.
  */
-void mt7996_mac_shutdown(struct mt7996_dev *dev)
+void mt7996_mac_shutdown(struct mt7996_dev *dev, bool host_resets_chip)
 {
 	struct mt76_dev *mdev = &dev->mt76;
 	struct mt7996_phy *phy;
@@ -2969,6 +2969,16 @@ void mt7996_mac_shutdown(struct mt7996_dev *dev)
 
 	if (!recovering)
 		return;
+
+	/* A host that hard-resets the chip on the way down and again before
+	 * the next link training clears the hung firmware itself, so skip
+	 * the firmware reload and its seconds of the reboot budget.
+	 */
+	if (host_resets_chip) {
+		dev_info(mdev->dev,
+			 "chip was mid-recovery, the host resets it before reboot\n");
+		return;
+	}
 
 	dev_info(mdev->dev, "chip was mid-recovery, restarting it before reboot\n");
 
