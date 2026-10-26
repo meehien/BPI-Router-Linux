@@ -520,6 +520,12 @@
 
 /* mPCIe SIM2 (11300000) */
 &pcie0 {
+	/*
+	 * GPIO7 is the WAKE# of this port, and through R23 (not fitted by
+	 * default) also the MT7996 RESETB on pin 51 of the slot. Leave it
+	 * out of the pin mux so that it can drive the chip reset.
+	 */
+	pinctrl-0 = <&pcie0_nowake_pins>;
 	status = "okay";
 };
 
@@ -596,6 +602,13 @@
 		mux {
 			function = "flash";
 			groups = "sdcard";
+		};
+	};
+
+	pcie0_nowake_pins: pcie0-nowake-pins {
+		mux {
+			function = "pcie";
+			groups = "pcie_2l_0_pereset", "pcie_clk_req_n0_0";
 		};
 	};
 
