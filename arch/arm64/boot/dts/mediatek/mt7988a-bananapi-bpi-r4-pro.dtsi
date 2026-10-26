@@ -534,6 +534,8 @@
 
 /* mPCIe (11310000 near leds) SIM3 */
 &pcie1 {
+	/* Second link of the BE14 MT7996, which pcie0 resets. */
+	mediatek,wifi-reset-port = <&pcie0>;
 	status = "okay";
 };
 
