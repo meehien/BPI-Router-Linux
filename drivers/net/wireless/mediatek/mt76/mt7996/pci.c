@@ -7,6 +7,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/pci.h>
 
 #include "mt7996.h"
@@ -262,6 +263,19 @@ static void mt7996_pci_remove(struct pci_dev *pdev)
 	mt7996_unregister_device(dev);
 }
 
+/* Whether the host controller holds a hard reset line of the chip, as
+ * pcie-mediatek-gen3 does with "wifi-reset-gpios", and so resets it
+ * after this driver has shut down.
+ */
+static bool mt7996_pci_host_resets_chip(struct pci_dev *pdev)
+{
+	struct pci_host_bridge *bridge = pci_find_host_bridge(pdev->bus);
+	struct device *host = bridge ? bridge->dev.parent : NULL;
+
+	return host && host->of_node &&
+	       of_property_present(host->of_node, "wifi-reset-gpios");
+}
+
 static void mt7996_pci_shutdown(struct pci_dev *pdev)
 {
 	struct mt76_dev *mdev = pci_get_drvdata(pdev);
@@ -271,7 +285,7 @@ static void mt7996_pci_shutdown(struct pci_dev *pdev)
 		return;
 
 	dev = container_of(mdev, struct mt7996_dev, mt76);
-	mt7996_mac_shutdown(dev);
+	mt7996_mac_shutdown(dev, mt7996_pci_host_resets_chip(pdev));
 }
 
 static void mt7996_pci_mark_removed(struct mt76_dev *mdev)
