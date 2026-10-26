@@ -481,12 +481,6 @@ static int mtk_pcie_devices_power_up(struct mtk_gen3_pcie *pcie)
 	int err;
 	u32 val;
 
-	if (pcie->wifi_reset) {
-		gpiod_set_value_cansleep(pcie->wifi_reset, 1);
-		msleep(pcie->wifi_reset_delay_ms);
-		gpiod_set_value_cansleep(pcie->wifi_reset, 0);
-	}
-
 	/*
 	 * Airoha EN7581 has a hw bug asserting/releasing PCIE_PE_RSTB signal
 	 * causing occasional PCIe link down. In order to overcome the issue,
@@ -500,6 +494,18 @@ static int mtk_pcie_devices_power_up(struct mtk_gen3_pcie *pcie)
 		val |= PCIE_MAC_RSTB | PCIE_PHY_RSTB | PCIE_BRG_RSTB |
 		       PCIE_PE_RSTB;
 		writel_relaxed(val, pcie->base + PCIE_RST_CTRL_REG);
+	}
+
+	/*
+	 * PERST# only resets the PCIe core of the endpoint. A WiFi chip whose
+	 * firmware hung before a warm reboot keeps that state across PERST#,
+	 * so reset the whole chip, with PERST# held, before the link is
+	 * trained.
+	 */
+	if (pcie->wifi_reset) {
+		gpiod_set_value_cansleep(pcie->wifi_reset, 1);
+		msleep(pcie->wifi_reset_delay_ms);
+		gpiod_set_value_cansleep(pcie->wifi_reset, 0);
 	}
 
 	err = pci_pwrctrl_power_on_devices(pcie->dev);
@@ -1413,6 +1419,14 @@ static void mtk_pcie_shutdown(struct platform_device *pdev)
 	struct mtk_gen3_pcie *pcie = platform_get_drvdata(pdev);
 
 	mtk_pcie_devices_power_down(pcie);
+
+	/*
+	 * Hold the WiFi chip in reset across the reboot, so that whatever
+	 * state its firmware was in does not survive into the next boot.
+	 */
+	if (pcie->wifi_reset)
+		gpiod_set_value_cansleep(pcie->wifi_reset, 1);
+
 	mtk_pcie_power_down(pcie);
 }
 
