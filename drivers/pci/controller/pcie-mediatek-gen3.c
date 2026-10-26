@@ -26,6 +26,7 @@
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/of_pci.h>
+#include <linux/of_platform.h>
 #include <linux/pci.h>
 #include <linux/pci-pwrctrl.h>
 #include <linux/phy/phy.h>
@@ -1335,12 +1336,48 @@ err_setup:
 	return err;
 }
 
+/*
+ * A WiFi chip with one link on each of two ports is hard-reset through
+ * the port that holds "wifi-reset-gpios", which drops the link on the
+ * other port too. "mediatek,wifi-reset-port" on that other port points
+ * at the resetting one: defer until it is bound, so its reset is over
+ * before this port trains its link.
+ */
+static int mtk_pcie_wait_wifi_reset_port(struct device *dev)
+{
+	struct platform_device *port;
+	struct device_node *np;
+	bool bound;
+
+	np = of_parse_phandle(dev->of_node, "mediatek,wifi-reset-port", 0);
+	if (!np)
+		return 0;
+
+	port = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!port)
+		return dev_err_probe(dev, -EPROBE_DEFER,
+				     "WiFi reset port not created yet\n");
+
+	bound = device_is_bound(&port->dev);
+	put_device(&port->dev);
+	if (!bound)
+		return dev_err_probe(dev, -EPROBE_DEFER,
+				     "waiting for the WiFi reset port\n");
+
+	return 0;
+}
+
 static int mtk_pcie_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct mtk_gen3_pcie *pcie;
 	struct pci_host_bridge *host;
 	int err;
+
+	err = mtk_pcie_wait_wifi_reset_port(dev);
+	if (err)
+		return err;
 
 	host = devm_pci_alloc_host_bridge(dev, sizeof(*pcie));
 	if (!host)
