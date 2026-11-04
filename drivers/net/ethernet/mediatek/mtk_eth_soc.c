@@ -6520,7 +6520,7 @@ static int mtk_probe(struct platform_device *pdev)
 	if (!eth->dummy_dev) {
 		err = -ENOMEM;
 		dev_err(eth->dev, "failed to allocated dummy device\n");
-		goto err_unreg_netdev;
+		goto err_deinit_ppe;
 	}
 	eth->dummy_dev->threaded = 1;
 	strcpy(eth->dummy_dev->name, "mtk_eth");
@@ -6568,15 +6568,14 @@ static int mtk_probe(struct platform_device *pdev)
 
 err_unreg_netdev:
 	mtk_unreg_dev(eth);
-	free_netdev(eth->dummy_dev);
 err_deinit_ppe:
 	/* A netdev opened while probe was still registering can have queued
 	 * the frame-engine reset worker, which takes rtnl and drives the
 	 * hardware; cancel it before anything below is torn down.
 	 */
 	cancel_work_sync(&eth->pending_work);
-	mtk_napi_del(eth);
 	if (eth->dummy_dev) {
+		mtk_napi_del(eth);
 		free_netdev(eth->dummy_dev);
 	}
 
