@@ -6087,6 +6087,13 @@ static int mtk_add_mac(struct mtk_eth *eth, struct device_node *np)
 				mac->phylink_config.pcs_interfaces);
 			__set_bit(PHY_INTERFACE_MODE_USXGMII,
 				mac->phylink_config.pcs_interfaces);
+
+			/* Without a count, phylink skips fill_available_pcs
+			 * and only a PCS provider registered after this MAC
+			 * is ever attached.
+			 */
+			mac->phylink_config.num_possible_pcs =
+				fwnode_phylink_pcs_count(of_fwnode_handle(np));
 		} else {
 			if (MTK_HAS_CAPS(eth->soc->caps, MTK_SHARED_SGMII)) {
 				/* single LynxI PCS used by either GMAC */
