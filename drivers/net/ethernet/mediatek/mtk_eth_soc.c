@@ -6215,8 +6215,8 @@ static int mtk_mac_assign_address(struct mtk_eth *eth, int i, bool test_defer_on
 	if (err) {
 		/* If the mac address is invalid, use random mac address */
 		eth_hw_addr_random(eth->netdev[i]);
-		dev_err(eth->dev, "generated random MAC address %pM\n",
-			eth->netdev[i]);
+		dev_info(eth->dev, "generated random MAC address %pM\n",
+			eth->netdev[i]->dev_addr);
 	}
 
 	return 0;
