@@ -471,9 +471,11 @@
 				};
 			};
 
+			/* U13 is not fitted on the BPI-R4 Pro v1.0 */
 			ina226: adc@40 {
 				compatible = "ti,ina226";
 				reg = <0x40>;
+				status = "disabled";
 			};
 
 			pcf8563: rtc@51 {
