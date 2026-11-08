@@ -431,6 +431,7 @@
 	pca9545: i2c-mux@70 {
 		compatible = "nxp,pca9545";
 		reg = <0x70>;
+		vdd-supply = <&reg_3p3v>;
 		#address-cells = <1>;
 		#size-cells = <0>;
 
@@ -442,6 +443,7 @@
 			pca9555: i2c-gpio-expander@20 {
 				compatible = "nxp,pca9555";
 				reg = <0x20>;
+				vcc-supply = <&reg_3p3v>;
 				gpio-controller;
 				#gpio-cells = <2>;
 
@@ -486,6 +488,7 @@
 			p24c02: eeprom@57 {
 				compatible = "atmel,24c02";
 				reg = <0x57>;
+				vcc-supply = <&reg_3p3v>;
 				address-width = <8>;
 				pagesize = <8>;
 				size = <256>;
@@ -708,11 +711,15 @@
 	/* Use U2P only instead of both U3P/U2P due to U3P serdes shared with pcie2 */
 	phys = <&xphyu2port0 PHY_TYPE_USB2>;
 	mediatek,u3p-dis-msk = <1>;
+	vusb33-supply = <&reg_3p3v>;
+	vbus-supply = <&rt5190_buck1>;
 	status = "okay";
 };
 
 /* front USB */
 &ssusb1 {
+	vusb33-supply = <&reg_3p3v>;
+	vbus-supply = <&rt5190_buck1>;
 	status = "okay";
 };
 
