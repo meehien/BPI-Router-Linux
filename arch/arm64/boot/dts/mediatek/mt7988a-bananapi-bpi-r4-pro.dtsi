@@ -97,6 +97,29 @@
 		regulator-always-on;
 	};
 
+	/*
+	 * 3.3 V pins of the mPCIe slots A and B (UP7/UP8, LA1314HD from
+	 * VDD_SYS). EN is mPCIe_A_PDN/mPCIe_B_PDN, pulled to on; the output
+	 * is 3.31 V or 3.57 V by mPCIe_AB_Vset, which the DT leaves alone.
+	 */
+	reg_pciea_3p3v: regulator-pciea-3p3v {
+		compatible = "regulator-fixed";
+		regulator-name = "PCIeA_3P3V";
+		gpio = <&pca9555 8 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+		regulator-always-on;
+	};
+
+	reg_pcieb_3p3v: regulator-pcieb-3p3v {
+		compatible = "regulator-fixed";
+		regulator-name = "PCIeB_3P3V";
+		gpio = <&pca9555 9 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+		regulator-always-on;
+	};
+
 	/* SFP1 cage (LAN) */
 	sfp1: sfp1 {
 		compatible = "sff,sfp";
@@ -512,9 +535,11 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 
+			/* on the BE14; its supply on the card is not documented */
 			wifi_eeprom: eeprom@51 {
 				compatible = "atmel,24c02";
 				reg = <0x51>;
+				vcc-supply = <&reg_pciea_3p3v>;
 				address-width = <8>;
 				pagesize = <8>;
 				size = <256>;
