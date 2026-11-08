@@ -1609,9 +1609,12 @@ static int _sta_info_move_state(struct sta_info *sta,
 			 * (after ensuring concurrent TX completed) so we won't
 			 * transmit anything later unencrypted if/when keys are
 			 * also removed, which might otherwise happen depending
-			 * on how the hardware offload works.
+			 * on how the hardware offload works. Without a flush op
+			 * the wait keeps no queued frame off the air, as the
+			 * driver queue is not flushed.
 			 */
-			if (local->ops->set_key) {
+			if (local->ops->set_key &&
+			    (local->ops->flush_sta || local->ops->flush)) {
 				synchronize_net();
 				drv_flush_sta(local, sta->sdata, sta);
 			}
