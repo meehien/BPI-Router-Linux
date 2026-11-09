@@ -3108,6 +3108,15 @@ struct ieee80211_txq {
  * @IEEE80211_HW_PER_STA_AP_GTK: Install GTKs to the AP STA entry instead
  *	of with %NULL sta.
  *
+ * @IEEE80211_HW_DEFERRED_AIRTIME_REPORT: The driver reports the TX airtime
+ *	of a station with ieee80211_sta_register_airtime() some time after
+ *	the TX status of the frames, and each call covers every frame of
+ *	that station and AC that completed since the previous call. The
+ *	estimate of a completed frame then stays in the airtime deficit
+ *	until the next call. A driver that sets this flag must call
+ *	ieee80211_sta_register_airtime() for each station and AC at a
+ *	regular interval, also with an airtime of 0.
+ *
  * @NUM_IEEE80211_HW_FLAGS: number of hardware flags, used for sizing arrays
  */
 enum ieee80211_hw_flags {
@@ -3169,6 +3178,7 @@ enum ieee80211_hw_flags {
 	IEEE80211_HW_HANDLES_QUIET_CSA,
 	IEEE80211_HW_STRICT,
 	IEEE80211_HW_SUPPORTS_NDP_BLOCKACK,
+	IEEE80211_HW_DEFERRED_AIRTIME_REPORT,
 	IEEE80211_HW_PER_STA_AP_GTK,
 
 	/* keep last, obviously */
@@ -6927,6 +6937,10 @@ void ieee80211_sta_recalc_aggregates(struct ieee80211_sta *pubsta);
  * aggregate, or asynchronously as airtime usage information becomes available.
  * TX and RX airtime can be reported together, or separately by setting one of
  * them to 0.
+ *
+ * With %IEEE80211_HW_DEFERRED_AIRTIME_REPORT, each call also drops the
+ * estimated airtime of the frames of the AC that completed since the
+ * previous call, as the reported airtime covers them.
  *
  * @pubsta: the station
  * @tid: the TID to register airtime for
