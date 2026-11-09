@@ -178,15 +178,11 @@ static int nvme_parse_quirk_entry(char *s, struct quirk_entry *entry)
 	return nvme_parse_quirk_names(field, entry);
 }
 
-static int quirks_param_set(const char *value, const struct kernel_param *kp)
+static int nvme_parse_quirks(const char *value)
 {
-	int count, err, i;
+	int count, err = 0, i;
 	struct quirk_entry *qlist;
 	char *field, *val, *sep_ptr;
-
-	err = param_set_copystring(value, kp);
-	if (err)
-		return err;
 
 	val = kstrdup(value, GFP_KERNEL);
 	if (!val)
@@ -230,6 +226,25 @@ out_free_qlist:
 out_free_val:
 	kfree(val);
 	return err;
+}
+
+static int quirks_param_set(const char *value, const struct kernel_param *kp)
+{
+	int err;
+
+	err = param_set_copystring(value, kp);
+	if (err)
+		return err;
+
+	/*
+	 * Built in, the parameter is set while the kernel command line is
+	 * parsed, before the slab allocator is up. Keep the copy and let
+	 * nvme_init() parse it.
+	 */
+	if (!slab_is_available())
+		return 0;
+
+	return nvme_parse_quirks(value);
 }
 
 static char quirks_param[128];
@@ -4331,6 +4346,9 @@ static int __init nvme_init(void)
 	BUILD_BUG_ON(sizeof(struct nvme_create_sq) != 64);
 	BUILD_BUG_ON(sizeof(struct nvme_delete_queue) != 64);
 	BUILD_BUG_ON(IRQ_AFFINITY_MAX_SETS < 2);
+
+	if (quirks_param[0] && !nvme_pci_quirk_list)
+		nvme_parse_quirks(quirks_param);
 
 	return pci_register_driver(&nvme_driver);
 }
