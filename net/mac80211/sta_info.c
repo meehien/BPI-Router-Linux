@@ -763,6 +763,7 @@ __sta_info_alloc(struct ieee80211_sub_if_data *sdata,
 		skb_queue_head_init(&sta->tx_filtered[i]);
 		sta->airtime[i].deficit = sta->airtime_weight;
 		atomic_set(&sta->airtime[i].aql_tx_pending, 0);
+		atomic_set(&sta->airtime[i].aql_tx_completed, 0);
 		sta->airtime[i].aql_limit_low = local->aql_txq_limit_low[i];
 		sta->airtime[i].aql_limit_high = local->aql_txq_limit_high[i];
 	}
@@ -2626,6 +2627,9 @@ void ieee80211_sta_register_airtime(struct ieee80211_sta *pubsta, u8 tid,
 	if (ieee80211_sta_keep_active(sta, ac))
 		sta->airtime[ac].deficit -= airtime;
 
+	if (ieee80211_hw_check(&local->hw, DEFERRED_AIRTIME_REPORT))
+		atomic_set(&sta->airtime[ac].aql_tx_completed, 0);
+
 	spin_unlock_bh(&local->active_txq_lock[ac]);
 }
 EXPORT_SYMBOL(ieee80211_sta_register_airtime);
@@ -2723,6 +2727,10 @@ void ieee80211_sta_update_pending_airtime(struct ieee80211_local *local,
 		if (tx_pending < 0)
 			atomic_cmpxchg(&sta->airtime[ac].aql_tx_pending,
 				       tx_pending, 0);
+
+		if (ieee80211_hw_check(&local->hw, DEFERRED_AIRTIME_REPORT))
+			atomic_add(tx_airtime,
+				   &sta->airtime[ac].aql_tx_completed);
 	}
 
 	atomic_sub(tx_airtime, &local->aql_total_pending_airtime);
