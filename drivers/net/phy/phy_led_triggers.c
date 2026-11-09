@@ -32,6 +32,9 @@ void phy_led_trigger_change_speed(struct phy_device *phy)
 {
 	struct phy_led_trigger *plt;
 
+	if (!phy->phy_num_led_triggers)
+		return;
+
 	if (!phy->link)
 		return phy_led_trigger_no_link(phy);
 
