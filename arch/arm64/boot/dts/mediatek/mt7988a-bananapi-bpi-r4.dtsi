@@ -284,6 +284,7 @@
 	pca9545: i2c-mux@70 {
 		compatible = "nxp,pca9545";
 		reg = <0x70>;
+		vdd-supply = <&reg_3p3v>;
 		reset-gpios = <&pio 5 GPIO_ACTIVE_LOW>;
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -302,6 +303,7 @@
 			eeprom@57 {
 				compatible = "atmel,24c02";
 				reg = <0x57>;
+				vcc-supply = <&reg_3p3v>;
 				size = <256>;
 			};
 
@@ -494,6 +496,8 @@
 };
 
 &ssusb1 {
+	vusb33-supply = <&reg_3p3v>;
+	vbus-supply = <&rt5190_buck1>;
 	status = "okay";
 };
 
