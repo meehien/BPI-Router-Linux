@@ -822,7 +822,6 @@ static void mt7996_init_work(struct work_struct *work)
 	struct mt7996_dev *dev = container_of(work, struct mt7996_dev,
 				 init_work);
 
-	mt7996_mcu_set_eeprom(dev);
 	mt7996_mac_init(dev);
 	mt7996_txbf_init(dev);
 	mt7996_mcu_set_dup_wtbl(dev);
@@ -1844,6 +1843,14 @@ int mt7996_register_device(struct mt7996_dev *dev)
 		goto stop_hw;
 
 	mt7996_dma_rro_start(dev);
+
+	/* The firmware takes ~15 s to answer the last page of the EEPROM
+	 * buffer. Wait for it here, before the interfaces exist, rather
+	 * than in mt7996_start(), which runs under rtnl.
+	 */
+	ret = mt7996_mcu_set_eeprom(dev);
+	if (ret)
+		dev_warn(dev->mt76.dev, "failed to set the eeprom: %d\n", ret);
 
 	ret = mt76_register_device(&dev->mt76, true, mt76_rates,
 				   ARRAY_SIZE(mt76_rates));
