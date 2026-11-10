@@ -10,6 +10,7 @@
 #include <net/flow_offload.h>
 #include <net/pkt_cls.h>
 #include <net/dsa.h>
+#include <linux/dsa/8021q.h>
 #include "mtk_eth_soc.h"
 #include "mtk_wed.h"
 
@@ -175,24 +176,65 @@ mtk_flow_mangle_ipv4(const struct flow_action_entry *act,
 	return 0;
 }
 
+/* Resolve a DSA user port to its conduit and return the port index.  The
+ * MTK special tag is written by the PPE through the entry's DSA field.  A
+ * tag_8021q based tagger instead carries the port in an outer 802.1Q tag,
+ * which the PPE inserts like any other VLAN; *tag_8021q is set for those
+ * and the caller pushes the tag (mtk_flow_get_8021q_vid()).
+ */
 static int
-mtk_flow_get_dsa_port(struct net_device **dev)
+mtk_flow_get_dsa_port(struct net_device **dev, bool *tag_8021q)
 {
 #if IS_ENABLED(CONFIG_NET_DSA)
 	struct dsa_port *dp;
+
+	*tag_8021q = false;
 
 	dp = dsa_port_from_netdev(*dev);
 	if (IS_ERR(dp))
 		return -ENODEV;
 
-	if (dp->cpu_dp->tag_ops->proto != DSA_TAG_PROTO_MTK)
+	switch (dp->cpu_dp->tag_ops->proto) {
+	case DSA_TAG_PROTO_MTK:
+		break;
+	case DSA_TAG_PROTO_MXL862_8021Q:
+		*tag_8021q = true;
+		break;
+	default:
 		return -ENODEV;
+	}
 
 	*dev = dsa_port_to_conduit(dp);
 
 	return dp->index;
 #else
+	*tag_8021q = false;
 	return -ENODEV;
+#endif
+}
+
+/* The VID of the outer tag that the tag_8021q tagger puts on frames for
+ * this user port (mxl862_8021q_xmit() uses the standalone VID with the PCP
+ * of the TX queue's traffic class), or 0 if the port does not use such a
+ * tagger.
+ */
+static u16
+mtk_flow_get_8021q_vid(struct net_device *dev)
+{
+#if IS_ENABLED(CONFIG_NET_DSA)
+	struct dsa_port *dp;
+
+	if (!dev || !dsa_user_dev_check(dev))
+		return 0;
+
+	dp = dsa_port_from_netdev(dev);
+	if (IS_ERR(dp) ||
+	    dp->cpu_dp->tag_ops->proto != DSA_TAG_PROTO_MXL862_8021Q)
+		return 0;
+
+	return dsa_tag_8021q_standalone_vid(dp);
+#else
+	return 0;
 #endif
 }
 
@@ -203,6 +245,7 @@ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
 {
 	struct mtk_wdma_info info = {};
 	int pse_port, dsa_port, queue;
+	bool tag_8021q;
 
 	if (mtk_flow_get_wdma_info(dev, dest_mac, &info) == 0) {
 		mtk_foe_entry_set_wdma(eth, foe, info.wdma_idx, info.queue,
@@ -228,7 +271,7 @@ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
 		goto out;
 	}
 
-	dsa_port = mtk_flow_get_dsa_port(&dev);
+	dsa_port = mtk_flow_get_dsa_port(&dev, &tag_8021q);
 
 	if (dev == eth->netdev[0])
 		pse_port = PSE_GDM1_PORT;
@@ -240,8 +283,15 @@ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
 		return -EOPNOTSUPP;
 
 	if (dsa_port >= 0) {
-		mtk_foe_entry_set_dsa(eth, foe, dsa_port);
+		if (!tag_8021q)
+			mtk_foe_entry_set_dsa(eth, foe, dsa_port);
+		/* The same QDMA queue mtk_select_queue() gives the tagged
+		 * frames of this port, including its fallback to queue 0
+		 * for ports past the last queue (MxL862xx port 13).
+		 */
 		queue = 3 + dsa_port;
+		if (queue >= MTK_QDMA_NUM_QUEUES)
+			queue = 0;
 	} else {
 		queue = pse_port - 1;
 	}
@@ -303,6 +353,7 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
 	int offload_type = 0;
 	int wed_index = -1;
 	u16 addr_type = 0;
+	u16 dsa_vid;
 	u8 l4proto = 0;
 	int err = 0;
 	int i;
@@ -502,8 +553,26 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
 	if (offload_type == MTK_PPE_PKT_TYPE_BRIDGE)
 		foe.bridge.vlan = data.vlan_in;
 
-	for (i = 0; i < data.vlan.num; i++)
-		mtk_foe_entry_set_vlan(eth, &foe, data.vlan.vlans[i].id);
+	/* A tag_8021q DSA tag is the outermost tag on the wire
+	 * (dsa_8021q_xmit() inserts it after the bridge's VLANs), so it
+	 * takes the entry's first VLAN slot and the flow's own VLANs follow.
+	 * The entry has two slots and no room for PPPoE behind the tag.
+	 */
+	dsa_vid = mtk_flow_get_8021q_vid(odev);
+	if (dsa_vid) {
+		if (data.vlan.num > 1 || data.pppoe.num)
+			return -EOPNOTSUPP;
+
+		err = mtk_foe_entry_set_vlan(eth, &foe, dsa_vid);
+		if (err)
+			return err;
+	}
+
+	for (i = 0; i < data.vlan.num; i++) {
+		err = mtk_foe_entry_set_vlan(eth, &foe, data.vlan.vlans[i].id);
+		if (err)
+			return err;
+	}
 
 	if (data.pppoe.num == 1)
 		mtk_foe_entry_set_pppoe(eth, &foe, data.pppoe.sid);
