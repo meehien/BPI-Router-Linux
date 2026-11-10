@@ -2634,8 +2634,25 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
 			if (MTK_HAS_CAPS(eth->soc->caps, MTK_36BIT_DMA))
 				addr64 = RX_DMA_GET_ADDR64(trxd.rxd2);
 
-			dma_unmap_single(eth->dma_dev, ((u64)trxd.rxd1 | addr64),
-					 ring->buf_size, DMA_FROM_DEVICE);
+			/* The skb is built over the received bytes only, and
+			 * the CPU has not touched the buffer since it was
+			 * mapped, so only those bytes need syncing.  A full
+			 * unmap sync would invalidate the whole buffer, which
+			 * the jumbo rings size for the largest MTU: about
+			 * 10 KB of cache maintenance per frame on a
+			 * non-coherent SoC, for a 66 byte ACK as much as for
+			 * a 9K frame. The frame can start NET_IP_ALIGN bytes
+			 * into the mapping (MTK_RX_2B_OFFSET).
+			 */
+			dma_sync_single_for_cpu(eth->dma_dev,
+						((u64)trxd.rxd1 | addr64),
+						min_t(u32, pktlen + NET_IP_ALIGN,
+						      ring->buf_size),
+						DMA_FROM_DEVICE);
+			dma_unmap_single_attrs(eth->dma_dev,
+					       ((u64)trxd.rxd1 | addr64),
+					       ring->buf_size, DMA_FROM_DEVICE,
+					       DMA_ATTR_SKIP_CPU_SYNC);
 
 			skb = build_skb(data, ring->frag_size);
 			if (unlikely(!skb)) {
