@@ -785,12 +785,24 @@ void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash)
 	switch (skb->protocol) {
 #if IS_ENABLED(CONFIG_NET_DSA)
 	case htons(ETH_P_XDSA):
-		if (!netdev_uses_dsa(skb->dev) ||
-		    skb->dev->dsa_ptr->tag_ops->proto != DSA_TAG_PROTO_MTK)
+		if (!netdev_uses_dsa(skb->dev))
 			goto out;
 
-		if (!skb_metadata_dst(skb))
+		switch (skb->dev->dsa_ptr->tag_ops->proto) {
+		case DSA_TAG_PROTO_MTK:
+			if (!skb_metadata_dst(skb))
+				tag += 4;
+			break;
+		case DSA_TAG_PROTO_MXL862_8021Q:
+			/* The outer 802.1Q tag only names the source port of
+			 * the switch, like the MTK special tag; the flow's own
+			 * VLAN, if any, is the tag behind it.
+			 */
 			tag += 4;
+			break;
+		default:
+			goto out;
+		}
 
 		if (get_unaligned_be16(tag) != ETH_P_8021Q)
 			break;
