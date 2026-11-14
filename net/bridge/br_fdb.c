@@ -1250,6 +1250,8 @@ static int __br_fdb_add(struct ndmsg *ndm, struct net_bridge *br,
 	int err = 0;
 
 	if (ndm->ndm_flags & NTF_USE) {
+		struct net_bridge_fdb_entry *fdb;
+
 		if (!p) {
 			pr_info("bridge: RTM_NEWNEIGH %s with NTF_USE is not supported\n",
 				br->dev->name);
@@ -1260,7 +1262,14 @@ static int __br_fdb_add(struct ndmsg *ndm, struct net_bridge *br,
 
 		local_bh_disable();
 		rcu_read_lock();
-		br_fdb_update(br, p, addr, vid, BIT(BR_FDB_ADDED_BY_USER));
+		/* A refresh of an existing entry must not turn a learned
+		 * entry into a user one: switchdev is never told about
+		 * "master dynamic" user entries, so the deletion of an entry
+		 * that was offloaded as learned would never reach the driver.
+		 */
+		fdb = br_fdb_find_rcu(br, addr, vid);
+		br_fdb_update(br, p, addr, vid,
+			      fdb ? 0 : BIT(BR_FDB_ADDED_BY_USER));
 		rcu_read_unlock();
 		local_bh_enable();
 	} else if (ndm->ndm_flags & NTF_EXT_LEARNED) {
