@@ -19,27 +19,27 @@ void mt76_pci_disable_aspm(struct pci_dev *pdev)
 		parent_aspm_conf &= PCI_EXP_LNKCTL_ASPMC;
 	}
 
-	if (!aspm_conf && (!parent || !parent_aspm_conf)) {
-		/* aspm already disabled */
-		return;
-	}
-
-	dev_info(&pdev->dev, "disabling ASPM %s %s\n",
-		 (aspm_conf & PCI_EXP_LNKCTL_ASPM_L0S) ? "L0s" : "",
-		 (aspm_conf & PCI_EXP_LNKCTL_ASPM_L1) ? "L1" : "");
+	if (aspm_conf || parent_aspm_conf)
+		dev_info(&pdev->dev, "disabling ASPM %s %s\n",
+			 (aspm_conf & PCI_EXP_LNKCTL_ASPM_L0S) ? "L0s" : "",
+			 (aspm_conf & PCI_EXP_LNKCTL_ASPM_L1) ? "L1" : "");
 
 	if (IS_ENABLED(CONFIG_PCIEASPM)) {
 		int err;
-		int state = 0;
 
-		if (aspm_conf & PCI_EXP_LNKCTL_ASPM_L0S)
-			state |= PCIE_LINK_STATE_L0S;
-		if (aspm_conf & PCI_EXP_LNKCTL_ASPM_L1)
-			state |= PCIE_LINK_STATE_L1;
-
-		err = pci_disable_link_state(pdev, state);
+		/* Disable both states in the ASPM core even when the link has
+		 * none enabled now: a policy set after the probe enables every
+		 * state that was not disabled this way.
+		 */
+		err = pci_disable_link_state(pdev, PCIE_LINK_STATE_L0S |
+						   PCIE_LINK_STATE_L1);
 		if (!err)
 			return;
+	}
+
+	if (!aspm_conf && (!parent || !parent_aspm_conf)) {
+		/* aspm already disabled */
+		return;
 	}
 
 	/* both device and parent should have the same ASPM setting.
