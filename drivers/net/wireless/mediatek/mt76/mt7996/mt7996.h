@@ -455,6 +455,10 @@ struct mt7996_phy {
 		 */
 		u8 esr_req;
 	} sr;
+
+	/* smart carrier sense, set from debugfs (value + 1, 0 = untouched) */
+	u8 scs_req;
+	u8 scs_tick;
 };
 
 struct mt7996_dev {
@@ -890,6 +894,8 @@ int mt7996_mcu_fw_dbg_ctrl(struct mt7996_dev *dev, u32 module, u8 level);
 int mt7996_mcu_fw_debug_set(struct mt7996_dev *dev, u8 type, bool load);
 int mt7996_mcu_set_atf(struct mt7996_dev *dev, bool enable);
 int mt7996_mcu_sr_cmd(struct mt7996_phy *phy, u16 tag, u32 val, bool query);
+int mt7996_mcu_set_scs(struct mt7996_phy *phy, bool enable);
+void mt7996_mcu_scs_update(struct mt7996_phy *phy);
 int mt7996_mcu_trigger_assert(struct mt7996_dev *dev);
 void mt7996_mcu_rx_event(struct mt7996_dev *dev, struct sk_buff *skb);
 void mt7996_mcu_exit(struct mt7996_dev *dev);

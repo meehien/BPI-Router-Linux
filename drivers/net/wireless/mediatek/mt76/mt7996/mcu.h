@@ -1107,6 +1107,11 @@ enum {
 };
 
 enum {
+	UNI_CMD_SCS_SEND_DATA,
+	UNI_CMD_SCS_ENABLE = 0x3,
+};
+
+enum {
 	UNI_EVENT_SR_CFG_SR_ENABLE = 0x1,
 	UNI_EVENT_SR_SW_SD = 0x83,
 	UNI_EVENT_SR_HW_IND = 0xc9,
