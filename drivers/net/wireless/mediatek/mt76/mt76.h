@@ -13,6 +13,7 @@
 #include <linux/leds.h>
 #include <linux/usb.h>
 #include <linux/average.h>
+#include <linux/jump_label.h>
 #include <linux/soc/airoha/airoha_offload.h>
 #include <linux/soc/mediatek/mtk_wed.h>
 #include <net/mac80211.h>
@@ -232,6 +233,65 @@ struct mt76_queue_regs {
 	u32 dma_idx;
 } __packed __aligned(4);
 
+/* Host-path packet accounting and drop reasons (as in MediaTek's mt76,
+ * debug.h): per phy for tx and rx, per rx queue for DMA-level rx drops.
+ * Plain counters, read through debugfs; a lost increment is harmless.
+ */
+enum mt76_tx_debug_stats {
+	MT_TX_FROM_MAC80211,
+	MT_TX_TO_HW,
+	/* tx drop reason */
+	MT_TX_DROP_IN_TESTMODE,
+	MT_TX_DROP_STOPPED_QUEUE,
+	MT_TX_DROP_RESET_STATE,
+	MT_TX_DROP_GET_TXWI_FAIL,
+	MT_TX_DROP_DMA_FAIL,
+	MT_TX_DROP_AGG_EXCEEDED,
+	MT_TX_DROP_RING_FULL,
+	MT_TX_DROP_GET_TOKEN_FAIL,
+	MT_TX_DEBUG_STATS_MAX,
+};
+
+struct mt76_tx_debug {
+	u32 data[MT_TX_DEBUG_STATS_MAX];
+};
+
+enum mt76_rx_debug_stats {
+	/* per phy */
+	MT_RX_FROM_HW,
+	MT_RX_TO_MAC80211,
+	MT_RX_DROP_RXD_ERR,
+	MT_RX_DROP_STATE_ERR,
+	MT_RX_DEBUG_STATS_PER_PHY_MAX,
+	/* per rx queue */
+	MT_RX_DROP_DMAD_RRO_REPEAT = 0,
+	MT_RX_DROP_DMAD_RRO_OLDPKT,
+	MT_RX_DROP_DMAD_RRO_PN_CHK_FAIL,
+	MT_RX_DROP_DMAD_HW_DROP,
+	MT_RX_DROP_DMAD_TOKEN_NOT_FOUND,
+	MT_RX_DROP_DMAD_GET_TOKEN_FAIL,
+	MT_RX_DROP_DMAD_GET_RXWI_FAIL,
+	MT_RX_DROP_FRAG,
+	MT_RX_DROP_BUILD_SKB_FAIL,
+	MT_RX_DEBUG_STATS_PER_Q_MAX,
+};
+
+struct mt76_rx_debug {
+	u32 data[MT_RX_DEBUG_STATS_PER_PHY_MAX];
+};
+
+/* The per-packet counters (tx from mac80211 / to hw, rx from hw / to
+ * mac80211) count only while this key is on; drop counters always count,
+ * as they only move when a packet is dropped.
+ */
+DECLARE_STATIC_KEY_FALSE(mt76_pkt_stats_key);
+
+#define mt76_pkt_stat_inc(_stats, _idx)					\
+	do {								\
+		if (static_branch_unlikely(&mt76_pkt_stats_key))	\
+			(_stats).data[_idx]++;				\
+	} while (0)
+
 struct mt76_queue {
 	struct mt76_queue_regs __iomem *regs;
 
@@ -265,6 +325,8 @@ struct mt76_queue {
 	dma_addr_t desc_dma;
 	struct sk_buff *rx_head;
 	struct page_pool *page_pool;
+
+	u32 rx_drop[MT_RX_DEBUG_STATS_PER_Q_MAX];
 };
 
 /* cmd flag of a command that changes no firmware state; the core strips it
@@ -960,6 +1022,9 @@ struct mt76_phy {
 		bool al;
 		u8 pin;
 	} leds;
+
+	struct mt76_tx_debug tx_dbg_stats;
+	struct mt76_rx_debug rx_dbg_stats;
 };
 
 struct mt76_dev {
