@@ -4071,6 +4071,93 @@ mt7996_mcu_init_rx_airtime(struct mt7996_dev *dev)
 				     MCU_WM_UNI_CMD(VOW), true);
 }
 
+/* Token budget of each tx source for the WA firmware's RED: the WEDs and,
+ * last, the host. Layout and values as in MediaTek's mt76 for the same
+ * firmware (softmac_mt76, mt7996_mcu_wa_red_config()).
+ */
+static int mt7996_mcu_wa_red_config(struct mt7996_dev *dev)
+{
+#define RED_TOKEN_CONFIG	2
+#define RED_TOKEN_SRC_CNT	4
+	struct {
+		__le32 arg[3];
+
+		u8 mode;
+		u8 version;
+		u8 _rsv[4];
+		__le16 len;
+
+		__le16 tcp_offset;
+		__le16 priority_offset;
+		__le16 token_per_src[RED_TOKEN_SRC_CNT];
+		__le16 token_thr_per_src[RED_TOKEN_SRC_CNT];
+		u8 _rsv2[604];
+	} __packed *req;
+	int i, ret;
+
+	req = kzalloc_obj(*req, GFP_KERNEL);
+	if (!req)
+		return -ENOMEM;
+
+	req->arg[0] = cpu_to_le32(MCU_WA_PARAM_RED_CONFIG);
+	req->mode = RED_TOKEN_CONFIG;
+	req->len = cpu_to_le16(sizeof(*req) - sizeof(req->arg));
+	req->tcp_offset = cpu_to_le16(200);
+	req->priority_offset = cpu_to_le16(255);
+	for (i = 0; i < RED_TOKEN_SRC_CNT; i++) {
+		req->token_per_src[i] = cpu_to_le16(dev->mt76.mmio.wed.wlan.nbuf);
+		req->token_thr_per_src[i] = cpu_to_le16(dev->mt76.mmio.wed.wlan.nbuf);
+	}
+	req->token_per_src[RED_TOKEN_SRC_CNT - 1] = cpu_to_le16(dev->mt76.token_size);
+
+	ret = mt76_mcu_send_msg(&dev->mt76, MCU_WA_PARAM_CMD(SET), req,
+				sizeof(*req), false);
+	kfree(req);
+
+	return ret;
+}
+
+/* Offloaded (WED) traffic never passes mac80211, so AQL and fq do not limit
+ * how much of it a station has queued; the firmware's RED is the only queue
+ * control it gets. Enable it in WM and WA when WED is active, as mt7915 does
+ * (mt7915_mcu_set_red()) and as MediaTek's mt7996 does always; otherwise
+ * keep it off as before.
+ */
+static int mt7996_mcu_set_red(struct mt7996_dev *dev)
+{
+#define RED_DISABLE		0
+#define RED_BY_WA_ENABLE	2
+	struct {
+		u8 __rsv1[4];
+
+		__le16 tag;
+		__le16 len;
+		u8 enable;
+		u8 __rsv2[3];
+	} __packed req = {
+		.tag = cpu_to_le16(UNI_VOW_RED_ENABLE),
+		.len = cpu_to_le16(sizeof(req) - 4),
+		.enable = RED_BY_WA_ENABLE,
+	};
+	int ret;
+
+	if (!mtk_wed_device_active(&dev->mt76.mmio.wed) || !mt7996_has_wa(dev))
+		return mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
+					 MCU_WA_PARAM_RED, 0, 0);
+
+	ret = mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(VOW), &req,
+				sizeof(req), true);
+	if (ret)
+		return ret;
+
+	ret = mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
+				MCU_WA_PARAM_RED, 1, 0);
+	if (ret)
+		return ret;
+
+	return mt7996_mcu_wa_red_config(dev);
+}
+
 int mt7996_mcu_init_firmware(struct mt7996_dev *dev)
 {
 	int ret;
@@ -4113,6 +4200,12 @@ int mt7996_mcu_init_firmware(struct mt7996_dev *dev)
 	if (ret)
 		return ret;
 
+	ret = mt7996_mcu_set_red(dev);
+	if (!ret || !mtk_wed_device_active(&dev->mt76.mmio.wed))
+		return ret;
+
+	/* RED is an optimisation: run without it rather than without Wi-Fi */
+	dev_warn(dev->mt76.dev, "RED not enabled (%d), running without it\n", ret);
 	return mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
 				 MCU_WA_PARAM_RED, 0, 0);
 }
