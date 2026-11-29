@@ -508,6 +508,66 @@ static const struct file_operations fops_scs = {
 	.llseek = default_llseek,
 };
 
+/* MU modes per band for station records sent from now on (a station
+ * gets them when it next associates): "<band> <mask>", mask bits 0 DL
+ * OFDMA, 1 UL OFDMA, 2 DL MU-MIMO (only with a MU beamformer, as before),
+ * 3 UL MU-MIMO, as MediaTek's muru_onoff; mask -1 goes back to mainline's
+ * choice (DL OFDMA + DL MU-MIMO).
+ */
+static ssize_t
+mt7996_mu_write(struct file *file, const char __user *ubuf, size_t count,
+		loff_t *ppos)
+{
+	struct mt7996_dev *dev = file->private_data;
+	struct mt7996_phy *phy;
+	int val;
+
+	phy = mt7996_band_val_parse(dev, ubuf, count, &val);
+	if (IS_ERR(phy))
+		return PTR_ERR(phy);
+	if (val < -1 || val > 0xf)
+		return -EINVAL;
+
+	mutex_lock(&dev->mt76.mutex);
+	phy->mu_req = val < 0 ? 0 : MT7996_MU_SET | val;
+	mutex_unlock(&dev->mt76.mutex);
+
+	return count;
+}
+
+static ssize_t
+mt7996_mu_read(struct file *file, char __user *ubuf, size_t count,
+	       loff_t *ppos)
+{
+	struct mt7996_dev *dev = file->private_data;
+	char buf[96];
+	int band, len = 0;
+
+	for (band = 0; band < __MT_MAX_BAND; band++) {
+		struct mt76_phy *mphy = dev->mt76.phys[band];
+		u8 mu;
+
+		if (!mphy)
+			continue;
+		mu = ((struct mt7996_phy *)mphy->priv)->mu_req;
+		if (!(mu & MT7996_MU_SET))
+			len += scnprintf(buf + len, sizeof(buf) - len,
+					 "%d mainline\n", band);
+		else
+			len += scnprintf(buf + len, sizeof(buf) - len,
+					 "%d 0x%x\n", band, mu & 0xf);
+	}
+
+	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
+}
+
+static const struct file_operations fops_mu = {
+	.write = mt7996_mu_write,
+	.read = mt7996_mu_read,
+	.open = simple_open,
+	.llseek = default_llseek,
+};
+
 static const struct file_operations fops_sr_enhanced = {
 	.write = mt7996_sr_enhanced_write,
 	.open = simple_open,
@@ -1717,6 +1777,7 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
 	debugfs_create_file("sr_enhanced", 0200, dir, dev, &fops_sr_enhanced);
 	debugfs_create_file("sr_stats", 0600, dir, dev, &fops_sr_stats);
 	debugfs_create_file("scs", 0600, dir, dev, &fops_scs);
+	debugfs_create_file("mu", 0600, dir, dev, &fops_mu);
 	debugfs_create_file("tx_drop_stats", 0400, dir, dev, &mt7996_tx_drop_stats_fops);
 	debugfs_create_file("rx_drop_stats", 0400, dir, dev, &mt7996_rx_drop_stats_fops);
 	debugfs_create_file("count_packets", 0600, dir, dev, &fops_count_packets);
