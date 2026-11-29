@@ -9,6 +9,7 @@
 #include "mt7996.h"
 #include "../dma.h"
 #include "mac.h"
+#include "mt7996_trace.h"
 #include "mcu.h"
 
 #define to_rssi(field, rcpi)	((FIELD_GET(field, rcpi) - 220) / 2)
@@ -465,6 +466,8 @@ mt7996_mac_fill_rx(struct mt7996_dev *dev, enum mt76_rxq_id q,
 
 	phy = mphy->priv;
 	status->phy_idx = mphy->band_idx;
+
+	trace_mt7996_fill_rx(mphy->priv, skb->data, skb->len);
 
 	if (!test_bit(MT76_STATE_RUNNING, &mphy->state))
 		return -EINVAL;
@@ -1475,8 +1478,16 @@ next:
 
 			count++;
 			txwi = mt76_token_release(mdev, msdu, &wake);
-			if (!txwi)
+			if (!txwi) {
+				/* WED frees its own tokens; anything else is unknown */
+				if (!mtk_wed_device_active(&mdev->mmio.wed) ||
+				    !in_range(msdu, mdev->mmio.wed.wlan.token_start,
+					      mdev->mmio.wed.wlan.nbuf))
+					trace_mt7996_mac_tx_free(dev,
+						MT7996_TXFREE_INVALID_MSDU_ID, data, len,
+						wcid ? wcid->idx : 0, msdu);
 				continue;
+			}
 
 			mt7996_txwi_free(dev, txwi, link_sta, wcid,
 					 &free_list);
