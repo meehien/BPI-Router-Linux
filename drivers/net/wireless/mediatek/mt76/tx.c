@@ -377,7 +377,9 @@ mt76_tx(struct mt76_phy *phy, struct ieee80211_sta *sta,
 	struct mt76_dev *dev = phy->dev;
 	struct sk_buff_head *head;
 
+	mt76_pkt_stat_inc(phy->tx_dbg_stats, MT_TX_FROM_MAC80211);
 	if (mt76_testmode_enabled(phy)) {
+		phy->tx_dbg_stats.data[MT_TX_DROP_IN_TESTMODE]++;
 		ieee80211_free_txskb(phy->hw, skb);
 		return;
 	}
@@ -759,6 +761,7 @@ mt76_txq_schedule_pending_wcid(struct mt76_phy *phy, struct mt76_wcid *wcid,
 
 		q = phy->q_tx[qid];
 		if (mt76_txq_stopped(q) || test_bit(MT76_RESET, &phy->state)) {
+			phy->tx_dbg_stats.data[MT_TX_DROP_STOPPED_QUEUE]++;
 			ret = -1;
 			break;
 		}
