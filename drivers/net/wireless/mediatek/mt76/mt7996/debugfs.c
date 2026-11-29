@@ -1257,6 +1257,61 @@ static int mt7996_rx_drop_stats_show(struct seq_file *s, void *data)
 }
 DEFINE_SHOW_ATTRIBUTE(mt7996_rx_drop_stats);
 
+/* The hardware RRO's own counters (MediaTek's rro_mib), in the order of
+ * the WF_RRO_TOP statistic registers.
+ */
+static int mt7996_rro_stats_show(struct seq_file *s, void *data)
+{
+	static const char * const names[MT_RRO_STATISTIC_NUM] = {
+		"step_one", "repeat", "old_pkt", "within", "surpass", "bar",
+		"surpass_big_gap", "disconnect", "invalid",
+		"timeout_step_one", "timeout_flush_all", "buf_ran_out",
+	};
+	struct mt7996_dev *dev = s->private;
+	int i;
+
+	for (i = 0; i < MT_RRO_STATISTIC_NUM; i++)
+		seq_printf(s, "%-18s %u\n", names[i],
+			   mt76_rr(dev, MT_RRO_STATISTIC(i)));
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mt7996_rro_stats);
+
+/* One BA session entry of the hardware RRO: write the session id to
+ * rro_session_id, then read rro_session.
+ */
+static int mt7996_rro_session_show(struct seq_file *s, void *data)
+{
+	struct mt7996_dev *dev = s->private;
+	u16 sid = READ_ONCE(dev->rro_dbg_sid);
+	u32 dw0, dw1;
+
+	mutex_lock(&dev->mt76.mutex);
+	mt76_wr(dev, MT_RRO_DBG_RD_CTRL, MT_RRO_DBG_RD_EXEC |
+		FIELD_PREP(MT_RRO_DBG_RD_ADDR, MT_RRO_BA_DBG_ADDR(sid)));
+	dw0 = mt76_rr(dev, MT_RRO_DBG_RDAT_DW(sid & 1 ? 2 : 0));
+	dw1 = mt76_rr(dev, MT_RRO_DBG_RDAT_DW(sid & 1 ? 3 : 1));
+	mutex_unlock(&dev->mt76.mutex);
+
+	seq_printf(s, "session %u: %08x %08x\n", sid, dw0, dw1);
+	seq_printf(s, "ack_sn %u last_in_sn %u win_sz %lu\n",
+		   (u32)FIELD_GET(MT_RRO_BA_ACK_SN, dw0),
+		   (u32)FIELD_GET(MT_RRO_BA_LAST_IN_SN, dw0),
+		   FIELD_GET(MT_RRO_BA_WIN_SZ, dw0));
+	seq_printf(s, "sat %d bn %d bc %d bd %d cn %d\n",
+		   !!(dw0 & MT_RRO_BA_SAT), !!(dw0 & MT_RRO_BA_BN),
+		   !!(dw0 & MT_RRO_BA_BC), !!(dw0 & MT_RRO_BA_BD),
+		   !!(dw0 & MT_RRO_BA_CN));
+	seq_printf(s, "within_cnt %lu to_sel %lu last_in_rxtime %lu\n",
+		   FIELD_GET(MT_RRO_BA_WITHIN_CNT, dw1),
+		   FIELD_GET(MT_RRO_BA_TO_SEL, dw1),
+		   FIELD_GET(MT_RRO_BA_LAST_IN_RXTIME, dw1));
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mt7996_rro_session);
+
 int mt7996_init_debugfs(struct mt7996_dev *dev)
 {
 	struct dentry *dir;
@@ -1280,6 +1335,14 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
 	debugfs_create_file("tx_drop_stats", 0400, dir, dev, &mt7996_tx_drop_stats_fops);
 	debugfs_create_file("rx_drop_stats", 0400, dir, dev, &mt7996_rx_drop_stats_fops);
 	debugfs_create_file("count_packets", 0600, dir, dev, &fops_count_packets);
+	if (mt7996_has_hwrro(dev)) {
+		debugfs_create_file("rro_stats", 0400, dir, dev,
+				    &mt7996_rro_stats_fops);
+		debugfs_create_u16("rro_session_id", 0600, dir,
+				   &dev->rro_dbg_sid);
+		debugfs_create_file("rro_session", 0400, dir, dev,
+				    &mt7996_rro_session_fops);
+	}
 	debugfs_create_file("wa_trace", 0200, dir, dev, &fops_wa_trace);
 	debugfs_create_file("fw_debug_bin", 0600, dir, dev, &fops_fw_debug_bin);
 	/* TODO: wm fw cpu utilization */
