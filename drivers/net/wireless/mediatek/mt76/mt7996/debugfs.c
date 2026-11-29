@@ -325,6 +325,55 @@ mt7996_fw_debug_wm_get(void *data, u64 *val)
 DEFINE_DEBUGFS_ATTRIBUTE(fops_fw_debug_wm, mt7996_fw_debug_wm_get,
 			 mt7996_fw_debug_wm_set, "%lld\n");
 
+/* Any WM debug module at any level (UNI WSYS_CONFIG FW_DBG_CTRL): write the
+ * module index to fw_debug_module, then the level to fw_debug_level, which
+ * sends it. fw_debug_wm only switches the DEBUG_TXCMD..DEBUG_RPT_RA range.
+ */
+static int mt7996_fw_debug_module_set(void *data, u64 val)
+{
+	struct mt7996_dev *dev = data;
+
+	dev->fw_dbg_module = val;
+
+	return 0;
+}
+
+static int mt7996_fw_debug_module_get(void *data, u64 *val)
+{
+	struct mt7996_dev *dev = data;
+
+	*val = dev->fw_dbg_module;
+
+	return 0;
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(fops_fw_debug_module, mt7996_fw_debug_module_get,
+			 mt7996_fw_debug_module_set, "%lld\n");
+
+static int mt7996_fw_debug_level_set(void *data, u64 val)
+{
+	struct mt7996_dev *dev = data;
+
+	if (val > 0xff)
+		return -EINVAL;
+
+	dev->fw_dbg_lv = val;
+
+	return mt7996_mcu_fw_dbg_ctrl(dev, dev->fw_dbg_module, dev->fw_dbg_lv);
+}
+
+static int mt7996_fw_debug_level_get(void *data, u64 *val)
+{
+	struct mt7996_dev *dev = data;
+
+	*val = dev->fw_dbg_lv;
+
+	return 0;
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(fops_fw_debug_level, mt7996_fw_debug_level_get,
+			 mt7996_fw_debug_level_set, "%lld\n");
+
 static int
 mt7996_fw_debug_wa_set(void *data, u64 val)
 {
@@ -1194,6 +1243,8 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
 			    &mt7996_sys_recovery_ops);
 	debugfs_create_file("fw_debug_wm", 0600, dir, dev, &fops_fw_debug_wm);
 	debugfs_create_file("fw_debug_wa", 0600, dir, dev, &fops_fw_debug_wa);
+	debugfs_create_file("fw_debug_module", 0600, dir, dev, &fops_fw_debug_module);
+	debugfs_create_file("fw_debug_level", 0600, dir, dev, &fops_fw_debug_level);
 	debugfs_create_file_unsafe("wa_query", 0200, dir, dev, &fops_wa_query);
 	debugfs_create_file("ac_queue_cap", 0200, dir, dev, &fops_ac_queue_cap);
 	debugfs_create_file("tx_drop_stats", 0400, dir, dev, &mt7996_tx_drop_stats_fops);
