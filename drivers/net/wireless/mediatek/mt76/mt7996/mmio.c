@@ -637,8 +637,8 @@ int mt7996_mmio_wed_init(struct mt7996_dev *dev, void *pdev_ptr,
 			wed->wlan.id = 0x7992;
 	}
 
-	wed->wlan.nbuf = MT7996_HW_TOKEN_SIZE;
-	wed->wlan.token_start = MT7996_TOKEN_SIZE - wed->wlan.nbuf;
+	wed->wlan.nbuf = MT7996_WED_TOKEN_SIZE;
+	wed->wlan.token_start = 0;
 	wed->wlan.hif2 = hif2;
 
 	wed->wlan.amsdu_max_subframes = 8;
@@ -656,6 +656,8 @@ int mt7996_mmio_wed_init(struct mt7996_dev *dev, void *pdev_ptr,
 
 	if (mtk_wed_device_attach(wed))
 		return 0;
+
+	dev->mt76.token_start = wed->wlan.nbuf;
 
 	if (!hif2) {
 		dev->mt76.hwrro_mode = is_mt7996(&dev->mt76) ? MT76_HWRRO_V3
@@ -886,7 +888,7 @@ struct mt7996_dev *mt7996_mmio_probe(struct device *pdev,
 		.survey_flags = SURVEY_INFO_TIME_TX |
 				SURVEY_INFO_TIME_RX |
 				SURVEY_INFO_TIME_BSS_RX,
-		.token_size = MT7996_TOKEN_SIZE,
+		.token_size = MT7996_SW_TOKEN_SIZE,
 		.tx_prepare_skb = mt7996_tx_prepare_skb,
 		.tx_complete_skb = mt76_connac_tx_complete_skb,
 		.rx_skb = mt7996_queue_rx_skb,
