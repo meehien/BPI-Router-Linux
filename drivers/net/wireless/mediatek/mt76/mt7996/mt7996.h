@@ -447,6 +447,9 @@ struct mt7996_dev {
 	u32 fw_dbg_module;
 	u8 fw_dbg_lv;
 
+	/* firmware airtime fairness (VOW ATF), on by default with WED */
+	bool atf_enable;
+
 	struct mt7996_phy *radio_phy[MT7996_MAX_RADIOS];
 	struct wiphy_radio radios[MT7996_MAX_RADIOS];
 	struct wiphy_radio_freq_range radio_freqs[MT7996_MAX_RADIOS];
@@ -862,6 +865,7 @@ int mt7996_mcu_wa_cmd(struct mt7996_dev *dev, int cmd, u32 a1, u32 a2, u32 a3);
 int mt7996_mcu_fw_log_2_host(struct mt7996_dev *dev, u8 type, u8 ctrl);
 int mt7996_mcu_fw_dbg_ctrl(struct mt7996_dev *dev, u32 module, u8 level);
 int mt7996_mcu_fw_debug_set(struct mt7996_dev *dev, u8 type, bool load);
+int mt7996_mcu_set_atf(struct mt7996_dev *dev, bool enable);
 int mt7996_mcu_trigger_assert(struct mt7996_dev *dev);
 void mt7996_mcu_rx_event(struct mt7996_dev *dev, struct sk_buff *skb);
 void mt7996_mcu_exit(struct mt7996_dev *dev);
