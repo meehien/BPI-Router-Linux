@@ -1312,6 +1312,112 @@ static int mt7996_rro_session_show(struct seq_file *s, void *data)
 }
 DEFINE_SHOW_ATTRIBUTE(mt7996_rro_session);
 
+/* Hardware pointers of every WFDMA ring, host side and firmware side
+ * (MediaTek's tr_info). All blocks share one layout: interrupt status and
+ * mask at 0x200/0x204, GLO_CFG at 0x208, tx ring n at 0x300 + 0x10 n and
+ * rx ring n at 0x500 + 0x10 n (base, count, CPU index, DMA index).
+ */
+static void
+mt7996_dma_ring_show(struct seq_file *s, struct mt7996_dev *dev,
+		     const char *name, u32 addr, bool rx)
+{
+	u32 base = mt76_rr(dev, addr), ctrl1 = mt76_rr(dev, addr + 4);
+	u32 cidx = mt76_rr(dev, addr + 8), didx = mt76_rr(dev, addr + 12);
+	u32 cnt = ctrl1, queued;
+
+	if (rx) {
+		cnt &= 0xfff;
+		cidx &= 0xfff;
+		didx &= 0xfff;
+	}
+	/* an unused ring keeps its reset count but has no base */
+	if (!base)
+		return;
+
+	if (rx)
+		queued = didx > cidx ? didx - cidx - 1 : didx - cidx + cnt - 1;
+	else
+		queued = cidx >= didx ? cidx - didx : cidx - didx + cnt;
+
+	seq_printf(s, "%-14s %08x %08x %5u %5u %5u\n", name, base, ctrl1,
+		   cidx, didx, cnt ? queued % cnt : 0);
+}
+
+static void
+mt7996_dma_blk_show(struct seq_file *s, struct mt7996_dev *dev,
+		    const char *blk, u32 base, int ntx, int nrx,
+		    const char * const *tx_names, const char * const *rx_names)
+{
+	u32 glo = mt76_rr(dev, base + 0x208);
+	char name[16];
+	int i;
+
+	seq_printf(s, "%s: int %08x mask %08x glo_cfg %08x tx en/busy %d/%d rx en/busy %d/%d\n",
+		   blk, mt76_rr(dev, base + 0x200), mt76_rr(dev, base + 0x204),
+		   glo, !!(glo & BIT(0)), !!(glo & BIT(1)), !!(glo & BIT(2)),
+		   !!(glo & BIT(3)));
+	for (i = 0; i < ntx; i++) {
+		snprintf(name, sizeof(name), "t%d%s%s", i,
+			 tx_names && tx_names[i] ? ":" : "",
+			 tx_names && tx_names[i] ? tx_names[i] : "");
+		mt7996_dma_ring_show(s, dev, name, base + 0x300 + i * 0x10, false);
+	}
+	for (i = 0; i < nrx; i++) {
+		snprintf(name, sizeof(name), "r%d%s%s", i,
+			 rx_names && rx_names[i] ? ":" : "",
+			 rx_names && rx_names[i] ? rx_names[i] : "");
+		mt7996_dma_ring_show(s, dev, name, base + 0x500 + i * 0x10, true);
+	}
+}
+
+static int mt7996_dma_rings_show(struct seq_file *s, void *data)
+{
+	/* ring roles of mt7996 with WA, from MediaTek's tr_info */
+	static const char * const host_tx[23] = {
+		[16] = "fwdl", [17] = "cmd-wm", [18] = "txd0-wa",
+		[19] = "txd1-wa", [20] = "cmd-wa", [21] = "txd2-wa",
+		[22] = "txd3-wa",
+	};
+	static const char * const host_rx[13] = {
+		"event-wm", "event-wa", "txfree0-wa", "txfree1-wa", "data0",
+		"data1", "buf1", "txfree1", "buf0", "txfree0", "msdu-pg0",
+		"msdu-pg1", "msdu-pg2",
+	};
+	static const char * const mcu_tx[7] = {
+		"event-wm", "event-wa", "txfree0-wa", "txfree1-wa", "txd-wm",
+		"txcmd-wm", "txd-wa",
+	};
+	static const char * const mcu_rx[11] = {
+		"fwdl", "cmd-wm", "txd0-wa", "txd1-wa", "cmd-wa", "data0-wm",
+		"txfree-wm", "spl-wm", "txfree-wa", "data1-wm", "txd2-wa",
+	};
+	static const char * const mem_names[2] = { "wm2wa", "wa2wm" };
+	struct mt7996_dev *dev = s->private;
+	bool named = is_mt7996(&dev->mt76) && mt7996_has_wa(dev);
+
+	seq_puts(s, "ring           base     ctrl1     cidx  didx queued\n");
+	mt7996_dma_blk_show(s, dev, "host", MT_WFDMA0_BASE, 23, 13,
+			    named ? host_tx : NULL, named ? host_rx : NULL);
+	if (dev->hif2)
+		mt7996_dma_blk_show(s, dev, "host pcie1", MT_WFDMA0_PCIE1_BASE,
+				    23, 13, named ? host_tx : NULL,
+				    named ? host_rx : NULL);
+	if (mt7996_has_hwrro(dev)) {
+		seq_puts(s, "rro:\n");
+		mt7996_dma_ring_show(s, dev, "ind-cmd",
+				     MT_RRO_IND_CMD_0_CTRL0, true);
+		mt7996_dma_ring_show(s, dev, "rx-ring-ap0",
+				     MT_RRO_TOP(0x650), true);
+	}
+	mt7996_dma_blk_show(s, dev, "mcu", 0x54000000, 7, 11,
+			    named ? mcu_tx : NULL, named ? mcu_rx : NULL);
+	mt7996_dma_blk_show(s, dev, "mem", 0x58000000, 2, 2,
+			    mem_names, mem_names);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mt7996_dma_rings);
+
 int mt7996_init_debugfs(struct mt7996_dev *dev)
 {
 	struct dentry *dir;
@@ -1335,6 +1441,7 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
 	debugfs_create_file("tx_drop_stats", 0400, dir, dev, &mt7996_tx_drop_stats_fops);
 	debugfs_create_file("rx_drop_stats", 0400, dir, dev, &mt7996_rx_drop_stats_fops);
 	debugfs_create_file("count_packets", 0600, dir, dev, &fops_count_packets);
+	debugfs_create_file("dma_rings", 0400, dir, dev, &mt7996_dma_rings_fops);
 	if (mt7996_has_hwrro(dev)) {
 		debugfs_create_file("rro_stats", 0400, dir, dev,
 				    &mt7996_rro_stats_fops);
