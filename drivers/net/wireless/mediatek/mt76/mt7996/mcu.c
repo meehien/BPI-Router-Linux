@@ -9,6 +9,7 @@
 #include "mcu.h"
 #include "mac.h"
 #include "eeprom.h"
+#include "mt7996_trace.h"
 
 #define fw_name(_dev, name, ...)	({			\
 	char *_fw;						\
@@ -402,6 +403,9 @@ mt7996_mcu_send_message(struct mt76_dev *mdev, struct sk_buff *skb,
 		else if (cmd & __MCU_CMD_FIELD_WM)
 			uni_txd->s2d_index = MCU_S2D_H2N;
 
+		trace_mt7996_mcu_cmd(dev, 1, uni_txd->cid, 0,
+				     skb->data, skb->len);
+
 		goto exit;
 	}
 
@@ -429,6 +433,8 @@ mt7996_mcu_send_message(struct mt76_dev *mdev, struct sk_buff *skb,
 	else
 		mcu_txd->s2d_index = MCU_S2D_H2N;
 
+	trace_mt7996_mcu_cmd(dev, 0, mcu_txd->cid, mcu_txd->ext_cid,
+			     skb->data, skb->len);
 exit:
 	if (wait_seq)
 		*wait_seq = seq;
@@ -1040,6 +1046,369 @@ mt7996_mcu_rx_ps_sync(struct mt7996_dev *dev, struct sk_buff *skb)
 }
 
 static void
+mt7996_mcu_rx_sr_event(struct mt7996_dev *dev, struct sk_buff *skb)
+{
+	struct mt7996_mcu_sr_event *e = (void *)skb->data;
+	size_t hdr = offsetof(struct mt7996_mcu_sr_event, value);
+	struct mt7996_phy *phy;
+	struct mt76_phy *mphy;
+	unsigned int i;
+
+	if (skb->len < hdr || e->band_idx >= __MT_MAX_BAND)
+		return;
+
+	mphy = dev->mt76.phys[e->band_idx];
+	if (!mphy)
+		return;
+	phy = mphy->priv;
+
+	switch (le16_to_cpu(e->tag)) {
+	case UNI_EVENT_SR_CFG_SR_ENABLE:
+		if (skb->len < hdr + sizeof(e->value))
+			return;
+		phy->sr.enable = le32_to_cpu(e->value);
+		phy->sr.ts_enable = jiffies;
+		break;
+	case UNI_EVENT_SR_HW_ESR_ENABLE:
+		if (skb->len < hdr + sizeof(e->value))
+			return;
+		phy->sr.esr_enable = le32_to_cpu(e->value);
+		phy->sr.ts_esr = jiffies;
+		break;
+	case UNI_EVENT_SR_HW_IND:
+		if (skb->len < hdr + sizeof(e->ind))
+			return;
+		phy->sr.non_srg_valid = le16_to_cpu(e->ind.non_srg_valid_cnt);
+		phy->sr.inter_bss_ppdu = le16_to_cpu(e->ind.inter_bss_ppdu_cnt);
+		phy->sr.sr_tx_mpdu = le32_to_cpu(e->ind.sr_ampdu_mpdu_cnt);
+		phy->sr.sr_tx_acked = le32_to_cpu(e->ind.sr_ampdu_mpdu_acked_cnt);
+		phy->sr.ts_ind = jiffies;
+		break;
+	case UNI_EVENT_SR_SW_SD:
+		i = e->band_idx;
+		if (i >= ARRAY_SIZE(e->sd) ||
+		    skb->len < hdr + (i + 1) * sizeof(e->sd[0]))
+			return;
+		phy->sr.sd.sr_tx = le32_to_cpu(e->sd[i].sr_tx_airtime);
+		phy->sr.sd.obss = le32_to_cpu(e->sd[i].obss_airtime);
+		phy->sr.sd.my_tx = le32_to_cpu(e->sd[i].my_tx_airtime);
+		phy->sr.sd.my_rx = le32_to_cpu(e->sd[i].my_rx_airtime);
+		phy->sr.sd.busy = le32_to_cpu(e->sd[i].channel_busy_time);
+		phy->sr.sd.total = le32_to_cpu(e->sd[i].total_airtime);
+		phy->sr.sd.total_ratio = le32_to_cpu(e->sd[i].total_airtime_ratio);
+		phy->sr.sd.obss_ratio = le32_to_cpu(e->sd[i].obss_airtime_ratio);
+		phy->sr.sd.rule = e->sd[i].rule;
+		phy->sr.ts_sd = jiffies;
+		break;
+	default:
+		break;
+	}
+}
+
+/* Preamble puncturing (UNI PP 0x38, PPMgmtUniCmdSetPpEnCtrl): with
+ * fw_auto off the card punctures the given bitmap (bit 0 = lowest 20 MHz,
+ * as cfg80211's chandef->punctured); with it on, the card picks the
+ * disabled subchannels itself and reports them (MCU_UNI_EVENT_PP).
+ * Unacknowledged, as MediaTek sends it.
+ */
+int mt7996_mcu_set_pp(struct mt7996_phy *phy, bool fw_auto, u16 bitmap)
+{
+	struct {
+		u8 __rsv1[4];
+
+		__le16 tag;
+		__le16 len;
+		u8 mgmt_mode;
+		u8 band_idx;
+		u8 force_bitmap_ctrl;
+		u8 auto_mode;
+		__le16 bitmap;
+		u8 csa_enable;
+		u8 __rsv2;
+	} __packed req = {
+		.tag = cpu_to_le16(UNI_CMD_PP_EN_CTRL),
+		.len = cpu_to_le16(sizeof(req) - 4),
+		.mgmt_mode = !fw_auto,
+		.band_idx = phy->mt76->band_idx,
+		.force_bitmap_ctrl = fw_auto ? 0 : 2,
+		.auto_mode = fw_auto,
+		.bitmap = cpu_to_le16(bitmap),
+	};
+
+	return mt76_mcu_send_msg(&phy->dev->mt76, MCU_WM_UNI_CMD(PP), &req,
+				 sizeof(req), false);
+}
+
+/* Auto mode: (re)start the card's choice for the band's current channel. */
+int mt7996_mcu_pp_auto(struct mt7996_phy *phy)
+{
+	struct cfg80211_chan_def *chandef = &phy->mt76->main_chandef;
+	int ret;
+
+	ret = mt7996_mcu_set_pp(phy, true, chandef->punctured);
+	if (!ret) {
+		phy->pp_auto_chan = chandef->chan;
+		phy->pp_auto_cf1 = chandef->center_freq1;
+		phy->pp_auto_width = chandef->width;
+	}
+
+	return ret;
+}
+
+/* Tell the card the band's puncturing after a channel set or a change of
+ * puncturing. In hostapd mode it is hostapd's bitmap (sent only once one
+ * has been used, so a band without puncturing is left as before). In auto
+ * mode the card chooses. WM answers every PP_EN whose bitmap differs from
+ * the one it holds with a DSCB report carrying the sent bitmap
+ * (PPMgmtUniCmdSetPpEnCtrl -> its bitmap update), so an auto command sent
+ * with hostapd's bitmap while the card holds its own choice comes back as
+ * a new "choice", and hostapd switches back: a loop. The auto command is
+ * therefore sent again only when the channel itself (primary, centre,
+ * width) is new, not when only the puncturing changed, which is hostapd
+ * following the card's report (whichever way mac80211 applies the switch).
+ */
+int mt7996_mcu_pp_update(struct mt7996_phy *phy)
+{
+	struct cfg80211_chan_def *chandef = &phy->mt76->main_chandef;
+	u16 bitmap = chandef->punctured;
+	int ret;
+
+	if (!chandef->chan || chandef->chan->band == NL80211_BAND_2GHZ)
+		return 0;
+
+	if (phy->pp_mode == MT7996_PP_AUTO) {
+		if (phy->pp_auto_chan == chandef->chan &&
+		    phy->pp_auto_cf1 == chandef->center_freq1 &&
+		    phy->pp_auto_width == chandef->width)
+			return 0;
+
+		return mt7996_mcu_pp_auto(phy);
+	}
+
+	if (!bitmap && !phy->pp_sent)
+		return 0;
+
+	ret = mt7996_mcu_set_pp(phy, false, bitmap);
+	if (!ret)
+		phy->pp_sent = bitmap;
+
+	return ret;
+}
+
+static void
+mt7996_mcu_rx_pp_event(struct mt7996_dev *dev, struct sk_buff *skb)
+{
+	struct mt7996_mcu_pp_dscb_event *e = (void *)skb->data;
+	struct mt7996_phy *phy;
+	struct mt76_phy *mphy;
+	u16 tag, bitmap;
+
+	if (skb->len < sizeof(*e))
+		return;
+
+	tag = le16_to_cpu(e->tag);
+	if (tag != UNI_EVENT_PP_DSCB_IE && tag != UNI_EVENT_PP_CSA_DSCB_IE)
+		return;
+	if (!mt7996_band_valid(dev, e->band_idx))
+		return;
+
+	mphy = dev->mt76.phys[e->band_idx];
+	if (!mphy)
+		return;
+
+	phy = mphy->priv;
+	bitmap = le16_to_cpu(e->punct_bitmap);
+	phy->pp_fw_ts = jiffies;
+	if (bitmap == phy->pp_fw_bitmap)
+		return;
+
+	WRITE_ONCE(phy->pp_fw_bitmap, bitmap);
+	if (phy->pp_mode != MT7996_PP_AUTO)
+		return;
+
+	set_bit(e->band_idx, &dev->pp_pending);
+	queue_work(system_wq, &dev->pp_work);
+}
+
+struct mt7996_pp_csa {
+	enum nl80211_band band;
+	bool active;
+};
+
+static void mt7996_pp_csa_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
+{
+	struct mt7996_pp_csa *c = data;
+	struct ieee80211_bss_conf *conf;
+	unsigned int link_id;
+
+	for_each_vif_active_link(vif, conf, link_id)
+		if (conf->csa_active && conf->chanreq.oper.chan &&
+		    conf->chanreq.oper.chan->band == c->band)
+			c->active = true;
+}
+
+/* A report that comes while a channel switch is counting down on the band
+ * is not acted on: hostapd refuses a second switch then. The latest report
+ * is kept and compared again when the switch has completed
+ * (mt7996_pp_recheck(), from the beacon update that ends it).
+ */
+static bool mt7996_pp_csa_active(struct mt7996_phy *phy)
+{
+	struct mt7996_pp_csa c = {
+		.band = phy->mt76->main_chandef.chan->band,
+	};
+
+	ieee80211_iterate_active_interfaces_atomic(phy->mt76->hw,
+						   IEEE80211_IFACE_ITER_NORMAL,
+						   mt7996_pp_csa_iter, &c);
+	return c.active;
+}
+
+/* After a channel switch on the band: report the card's choice if hostapd
+ * does not advertise it yet.
+ */
+void mt7996_pp_recheck(struct mt7996_phy *phy)
+{
+	struct mt7996_dev *dev = phy->dev;
+
+	if (phy->pp_mode != MT7996_PP_AUTO ||
+	    READ_ONCE(phy->pp_fw_bitmap) == phy->mt76->main_chandef.punctured)
+		return;
+
+	set_bit(phy->mt76->band_idx, &dev->pp_pending);
+	queue_work(system_wq, &dev->pp_work);
+}
+
+/* Hand the card's new puncturing choice to user space as a change uevent
+ * of the wiphy (MT7996_PP_BAND, MT7996_PP_BITMAP in decimal, as hostapd's
+ * chan_switch punct_bitmap= takes it); a udev rule asks hostapd for a
+ * channel switch to the same channel with it, which updates the beacon's
+ * EHT operation and so the stations.
+ */
+void mt7996_pp_work(struct work_struct *work)
+{
+	struct mt7996_dev *dev = container_of(work, struct mt7996_dev, pp_work);
+	int band;
+
+	for (band = 0; band < __MT_MAX_BAND; band++) {
+		char b[24], m[32], *envp[] = { b, m, NULL };
+		struct mt76_phy *mphy;
+
+		if (!test_and_clear_bit(band, &dev->pp_pending))
+			continue;
+
+		mphy = dev->mt76.phys[band];
+		if (!mphy || !mphy->main_chandef.chan ||
+		    mt7996_pp_csa_active(mphy->priv))
+			continue;
+
+		snprintf(b, sizeof(b), "MT7996_PP_BAND=%d", band);
+		snprintf(m, sizeof(m), "MT7996_PP_BITMAP=%u",
+			 READ_ONCE(((struct mt7996_phy *)mphy->priv)->pp_fw_bitmap));
+		kobject_uevent_env(&mphy->hw->wiphy->dev.kobj, KOBJ_CHANGE, envp);
+	}
+}
+
+/* Smart carrier sense (MediaTek's scs_enable): the firmware moves the
+ * band's preamble detection threshold with the false-CCA rate it sees,
+ * bounded by the weakest station's signal, which the host sends it about
+ * once a second (mt7996_mcu_scs_update(), from mac_work).
+ */
+int mt7996_mcu_set_scs(struct mt7996_phy *phy, bool enable)
+{
+	struct {
+		u8 band_idx;
+		u8 __rsv[3];
+
+		__le16 tag;
+		__le16 len;
+
+		u8 enable;
+		u8 __rsv2[3];
+	} __packed req = {
+		.band_idx = phy->mt76->band_idx,
+		.tag = cpu_to_le16(UNI_CMD_SCS_ENABLE),
+		.len = cpu_to_le16(sizeof(req) - 4),
+		.enable = enable,
+	};
+
+	/* unacknowledged, as MediaTek sends it: an MCU timeout would restart
+	 * the firmware
+	 */
+	return mt76_mcu_send_msg(&phy->dev->mt76, MCU_WM_UNI_CMD(SCS), &req,
+				 sizeof(req), false);
+}
+
+void mt7996_mcu_scs_update(struct mt7996_phy *phy)
+{
+	struct mt7996_dev *dev = phy->dev;
+	struct {
+		u8 band_idx;
+		u8 __rsv[3];
+
+		__le16 tag;
+		__le16 len;
+
+		u8 __rsv2[6];
+		s8 min_rssi;
+		u8 __rsv3;
+	} __packed req = {
+		.band_idx = phy->mt76->band_idx,
+		.tag = cpu_to_le16(UNI_CMD_SCS_SEND_DATA),
+		.len = cpu_to_le16(sizeof(req) - 4),
+	};
+	int i, min_rssi = 0;
+
+	rcu_read_lock();
+	for (i = 0; i < mt7996_wtbl_size(dev); i++) {
+		struct mt76_wcid *wcid = rcu_dereference(dev->mt76.wcid[i]);
+		struct mt7996_sta_link *msta_link;
+
+		if (!wcid || !wcid->sta || wcid->phy_idx != phy->mt76->band_idx)
+			continue;
+
+		msta_link = container_of(wcid, struct mt7996_sta_link, wcid);
+		min_rssi = min(min_rssi, msta_link->ack_signal);
+	}
+	rcu_read_unlock();
+
+	req.min_rssi = clamp(min_rssi, -128, 0);
+	mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(SCS), &req, sizeof(req),
+			  false);
+}
+
+/* One spatial reuse command or query for the band (MediaTek's
+ * mt7996_mcu_set_sr_enable()). A set is answered by the usual result; a
+ * query (sent without waiting) by an MCU_UNI_EVENT_SR event, stored by
+ * mt7996_mcu_rx_sr_event().
+ */
+int mt7996_mcu_sr_cmd(struct mt7996_phy *phy, u16 tag, u32 val, bool query)
+{
+	struct {
+		u8 band_idx;
+		u8 __rsv[3];
+
+		__le16 tag;
+		__le16 len;
+
+		__le32 val;
+	} __packed req = {
+		.band_idx = phy->mt76->band_idx,
+		.tag = cpu_to_le16(tag),
+		.len = cpu_to_le16(sizeof(req) - 4),
+		.val = cpu_to_le32(val),
+	};
+
+	if (query)
+		return mt76_mcu_send_msg(&phy->dev->mt76,
+					 MCU_WM_UNI_CMD_QUERY(SR), &req,
+					 sizeof(req), false);
+
+	return mt76_mcu_send_msg(&phy->dev->mt76, MCU_WM_UNI_CMD(SR), &req,
+				 sizeof(req), true);
+}
+
+static void
 mt7996_mcu_uni_rx_unsolicited_event(struct mt7996_dev *dev, struct sk_buff *skb)
 {
 	struct mt7996_mcu_rxd *rxd = (struct mt7996_mcu_rxd *)skb->data;
@@ -1074,6 +1443,25 @@ void mt7996_mcu_rx_event(struct mt7996_dev *dev, struct sk_buff *skb)
 	struct mt7996_mcu_rxd *rxd = (struct mt7996_mcu_rxd *)skb->data;
 
 	if (skb->len < offsetofend(struct mt7996_mcu_rxd, ext_eid)) {
+		dev_kfree_skb(skb);
+		return;
+	}
+
+	trace_mt7996_mcu_event(dev, rxd->option & MCU_UNI_CMD_UNSOLICITED_EVENT,
+			       rxd->eid, rxd->ext_eid, skb->data, skb->len);
+
+	/* WM answers an SR query with an SR event carrying the query's
+	 * header, which nobody waits for: take it whatever its flags.
+	 */
+	if (rxd->eid == MCU_UNI_EVENT_SR) {
+		mt7996_mcu_rx_sr_event(dev, skb);
+		dev_kfree_skb(skb);
+		return;
+	}
+
+	/* nothing waits for the card's puncturing reports either */
+	if (rxd->eid == MCU_UNI_EVENT_PP) {
+		mt7996_mcu_rx_pp_event(dev, skb);
 		dev_kfree_skb(skb);
 		return;
 	}
@@ -1868,9 +2256,12 @@ mt7996_mcu_sta_amsdu_tlv(struct mt7996_dev *dev, struct sk_buff *skb,
 static void
 mt7996_mcu_sta_muru_tlv(struct mt7996_dev *dev, struct sk_buff *skb,
 			struct ieee80211_bss_conf *link_conf,
-			struct ieee80211_link_sta *link_sta)
+			struct ieee80211_link_sta *link_sta,
+			struct mt7996_vif_link *link)
 {
 	struct ieee80211_he_cap_elem *elem = &link_sta->he_cap.he_cap_elem;
+	struct mt7996_phy *phy = mt7996_vif_link_phy(link);
+	u8 mu = phy ? phy->mu_req : 0;
 	struct sta_rec_muru *muru;
 	struct tlv *tlv;
 
@@ -1886,6 +2277,14 @@ mt7996_mcu_sta_muru_tlv(struct mt7996_dev *dev, struct sk_buff *skb,
 			       link_conf->vht_mu_beamformer ||
 			       link_conf->vht_mu_beamformee;
 	muru->cfg.ofdma_dl_en = true;
+
+	/* debugfs mu: MediaTek's per-band muru_onoff */
+	if (mu & MT7996_MU_SET) {
+		muru->cfg.mimo_dl_en &= !!(mu & MT7996_MU_MIMO_DL);
+		muru->cfg.mimo_ul_en = !!(mu & MT7996_MU_MIMO_UL);
+		muru->cfg.ofdma_dl_en = !!(mu & MT7996_MU_OFDMA_DL);
+		muru->cfg.ofdma_ul_en = !!(mu & MT7996_MU_OFDMA_UL);
+	}
 
 	if (link_sta->vht_cap.vht_supported)
 		muru->mimo_dl.vht_mu_bfee =
@@ -3110,7 +3509,7 @@ int mt7996_mcu_add_sta(struct mt7996_dev *dev,
 		/* starec eht */
 		mt7996_mcu_sta_eht_tlv(skb, link_sta);
 		/* starec muru */
-		mt7996_mcu_sta_muru_tlv(dev, skb, link_conf, link_sta);
+		mt7996_mcu_sta_muru_tlv(dev, skb, link_conf, link_sta, link);
 
 		if (sta->mlo) {
 			mt7996_mcu_sta_mld_setup_tlv(dev, skb, link_conf->vif,
@@ -4071,6 +4470,208 @@ mt7996_mcu_init_rx_airtime(struct mt7996_dev *dev)
 				     MCU_WM_UNI_CMD(VOW), true);
 }
 
+/* Token budget of each tx source for the WA firmware's RED: the WEDs and,
+ * last, the host. Layout and values as in MediaTek's mt76 for the same
+ * firmware (softmac_mt76, mt7996_mcu_wa_red_config()).
+ */
+static int mt7996_mcu_wa_red_config(struct mt7996_dev *dev)
+{
+#define RED_TOKEN_CONFIG	2
+#define RED_TOKEN_SRC_CNT	4
+	struct {
+		__le32 arg[3];
+
+		u8 mode;
+		u8 version;
+		u8 _rsv[4];
+		__le16 len;
+
+		__le16 tcp_offset;
+		__le16 priority_offset;
+		__le16 token_per_src[RED_TOKEN_SRC_CNT];
+		__le16 token_thr_per_src[RED_TOKEN_SRC_CNT];
+		u8 _rsv2[604];
+	} __packed *req;
+	int i, ret;
+
+	req = kzalloc_obj(*req, GFP_KERNEL);
+	if (!req)
+		return -ENOMEM;
+
+	req->arg[0] = cpu_to_le32(MCU_WA_PARAM_RED_CONFIG);
+	req->mode = RED_TOKEN_CONFIG;
+	req->len = cpu_to_le16(sizeof(*req) - sizeof(req->arg));
+	req->tcp_offset = cpu_to_le16(200);
+	req->priority_offset = cpu_to_le16(255);
+	for (i = 0; i < RED_TOKEN_SRC_CNT; i++) {
+		req->token_per_src[i] = cpu_to_le16(dev->mt76.mmio.wed.wlan.nbuf);
+		req->token_thr_per_src[i] = cpu_to_le16(dev->mt76.mmio.wed.wlan.nbuf);
+	}
+	req->token_per_src[RED_TOKEN_SRC_CNT - 1] = cpu_to_le16(dev->mt76.token_size);
+
+	ret = mt76_mcu_send_msg(&dev->mt76, MCU_WA_PARAM_CMD(SET), req,
+				sizeof(*req), false);
+	kfree(req);
+
+	return ret;
+}
+
+/* Offloaded (WED) traffic never passes mac80211, so AQL and fq do not limit
+ * how much of it a station has queued; the firmware's RED is the only queue
+ * control it gets. Enable it in WM and WA when WED is active, as mt7915 does
+ * (mt7915_mcu_set_red()) and as MediaTek's mt7996 does always; otherwise
+ * keep it off as before.
+ */
+static int mt7996_mcu_set_red(struct mt7996_dev *dev)
+{
+#define RED_DISABLE		0
+#define RED_BY_WA_ENABLE	2
+	struct {
+		u8 __rsv1[4];
+
+		__le16 tag;
+		__le16 len;
+		u8 enable;
+		u8 __rsv2[3];
+	} __packed req = {
+		.tag = cpu_to_le16(UNI_VOW_RED_ENABLE),
+		.len = cpu_to_le16(sizeof(req) - 4),
+		.enable = RED_BY_WA_ENABLE,
+	};
+	int ret;
+
+	if (!mtk_wed_device_active(&dev->mt76.mmio.wed) || !mt7996_has_wa(dev))
+		return mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
+					 MCU_WA_PARAM_RED, 0, 0);
+
+	ret = mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(VOW), &req,
+				sizeof(req), true);
+	if (ret)
+		return ret;
+
+	ret = mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
+				MCU_WA_PARAM_RED, 1, 0);
+	if (ret)
+		return ret;
+
+	return mt7996_mcu_wa_red_config(dev);
+}
+
+static int
+mt7996_mcu_set_vow_drr(struct mt7996_dev *dev, u8 band, u32 ctrl_id,
+		       const void *val, size_t len)
+{
+	struct {
+		u8 __rsv1[4];
+
+		__le16 tag;
+		__le16 len;
+		__le16 wlan_idx;
+		u8 band_idx;
+		u8 wmm_idx;
+		__le32 ctrl_id;
+		u8 val[8];
+		u8 __rsv2[4];
+	} __packed req = {
+		.tag = cpu_to_le16(UNI_VOW_DRR_CTRL),
+		.len = cpu_to_le16(sizeof(req) - 4),
+		.band_idx = band,
+		.ctrl_id = cpu_to_le32(ctrl_id),
+	};
+
+	memcpy(req.val, val, min(len, sizeof(req.val)));
+
+	return mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(VOW), &req,
+				 sizeof(req), true);
+}
+
+#define VOW_ATF_APPLY		(GENMASK(15, 0) | BIT(16) | BIT(20) | BIT(21) | \
+				 BIT(25) | BIT(28) | BIT(29) | BIT(30) | BIT(31))
+#define VOW_ATF_REFILL_32US	FIELD_PREP(GENMASK(18, 16), 5)
+#define VOW_ATF_WMM_FIRST	(BIT(20) | BIT(21))
+#define VOW_ATF_NO_GRP_CHANGE	BIT(28)
+#define VOW_ATF_ENABLE		BIT(29)
+#define VOW_ATF_TOKEN_REFILL	BIT(30)
+#define VOW_ATF_KEEP_QUANTUM	(BIT(2) | BIT(3))
+#define VOW_ATF_RESET_ON_SER	(BIT(24) | BIT(25) | FIELD_PREP(GENMASK(30, 26), 26))
+#define VOW_ATF_SCH_APPLY	BIT(6)
+
+static int
+mt7996_mcu_set_vow_feature(struct mt7996_dev *dev, u8 band, bool atf)
+{
+	struct {
+		u8 __rsv1[4];
+
+		__le16 tag;
+		__le16 len;
+		__le32 apply;
+		__le32 apply_time_token;
+		__le32 apply_len_token;
+		u8 band_idx;
+		u8 __rsv2[7];
+		__le32 ctrl;
+		__le32 time_token;
+		__le32 len_token;
+		__le32 atf_ctrl;
+		__le32 sch_ctrl;
+	} __packed req = {
+		.tag = cpu_to_le16(UNI_VOW_FEATURE_CTRL),
+		.len = cpu_to_le16(sizeof(req) - 4),
+		.apply = cpu_to_le32(VOW_ATF_APPLY),
+		.apply_time_token = cpu_to_le32(0xffff),
+		.apply_len_token = cpu_to_le32(0xffff),
+		.band_idx = band,
+		/* bandwidth control (BWC) stays off, as in MediaTek's driver */
+		.ctrl = cpu_to_le32(GENMASK(15, 0) | VOW_ATF_REFILL_32US |
+				    VOW_ATF_WMM_FIRST | VOW_ATF_NO_GRP_CHANGE |
+				    VOW_ATF_TOKEN_REFILL |
+				    (atf ? VOW_ATF_ENABLE : 0)),
+		.atf_ctrl = cpu_to_le32(VOW_ATF_KEEP_QUANTUM |
+					VOW_ATF_RESET_ON_SER),
+		/* scheduling follows the policy, shared round-robin */
+		.sch_ctrl = cpu_to_le32(VOW_ATF_SCH_APPLY),
+	};
+
+	return mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(VOW), &req,
+				 sizeof(req), true);
+}
+
+/* Offloaded (WED) traffic never passes mac80211's airtime scheduler, so the
+ * card's own DRR scheduler is what shares airtime between its stations.
+ * Turn on its airtime fairness with MediaTek's values (deficit bound 64,
+ * quantum levels 6..36 in 256 us units), as their mt7996 does when WED is
+ * active; off means deficit bound 1 and ATF off.
+ */
+int mt7996_mcu_set_atf(struct mt7996_dev *dev, bool enable)
+{
+#define VOW_DRR_CTRL_AIRTIME_DEFICIT_BOUND	0x10
+#define VOW_DRR_CTRL_AIRTIME_QUANTUM_ALL	0x28
+	static const u8 quantum[8] = { 6, 12, 16, 20, 24, 28, 32, 36 };
+	__le32 deficit = cpu_to_le32(enable ? 64 : 1);
+	u8 band;
+	int ret;
+
+	for (band = MT_BAND0; mt7996_band_valid(dev, band); band++) {
+		ret = mt7996_mcu_set_vow_drr(dev, band,
+					     VOW_DRR_CTRL_AIRTIME_DEFICIT_BOUND,
+					     &deficit, sizeof(deficit));
+		if (ret)
+			return ret;
+
+		ret = mt7996_mcu_set_vow_drr(dev, band,
+					     VOW_DRR_CTRL_AIRTIME_QUANTUM_ALL,
+					     quantum, sizeof(quantum));
+		if (ret)
+			return ret;
+
+		ret = mt7996_mcu_set_vow_feature(dev, band, enable);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
 int mt7996_mcu_init_firmware(struct mt7996_dev *dev)
 {
 	int ret;
@@ -4113,8 +4714,27 @@ int mt7996_mcu_init_firmware(struct mt7996_dev *dev)
 	if (ret)
 		return ret;
 
-	return mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
-				 MCU_WA_PARAM_RED, 0, 0);
+	ret = mt7996_mcu_set_red(dev);
+	if (ret && mtk_wed_device_active(&dev->mt76.mmio.wed)) {
+		/* RED is an optimisation: run without it rather than without Wi-Fi */
+		dev_warn(dev->mt76.dev, "RED not enabled (%d), running without it\n", ret);
+		ret = mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
+					MCU_WA_PARAM_RED, 0, 0);
+	}
+	if (ret)
+		return ret;
+
+	/* so is airtime fairness; this also restores it after a restart */
+	if (dev->atf_enable) {
+		ret = mt7996_mcu_set_atf(dev, true);
+		if (ret) {
+			dev_warn(dev->mt76.dev,
+				 "airtime fairness not enabled (%d)\n", ret);
+			dev->atf_enable = false;
+		}
+	}
+
+	return 0;
 }
 
 int mt7996_mcu_init(struct mt7996_dev *dev)
@@ -4543,34 +5163,8 @@ int mt7996_mcu_set_chan_info(struct mt7996_phy *phy, u16 tag)
 
 int mt7996_mcu_set_punct(struct mt7996_phy *phy)
 {
-	struct cfg80211_chan_def *chandef = &phy->mt76->chandef;
-	struct mt7996_dev *dev = phy->dev;
-	struct {
-		u8 __rsv[4];
-
-		__le16 tag;
-		__le16 len;
-		u8 mgmt_mode;
-		u8 band_idx;
-		u8 force_bitmap_ctrl;
-		u8 auto_mode;
-		__le16 bitmap;
-		u8 csa_enable;
-		u8 __rsv2;
-	} __packed req = {
-		.tag = cpu_to_le16(UNI_CMD_PP_EN_CTRL),
-		.len = cpu_to_le16(sizeof(req) - 4),
-		.mgmt_mode = 1,
-		.band_idx = phy->mt76->band_idx,
-		.force_bitmap_ctrl = 2,
-		.bitmap = cpu_to_le16(chandef->punctured),
-	};
-
-	if (chandef->chan->band == NL80211_BAND_2GHZ)
-		return 0;
-
-	return mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(PP),
-				 &req, sizeof(req), false);
+	/* the bitmap of hostapd, or the choice of the card in auto mode */
+	return mt7996_mcu_pp_update(phy);
 }
 
 static int

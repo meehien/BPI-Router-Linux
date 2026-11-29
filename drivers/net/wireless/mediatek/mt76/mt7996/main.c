@@ -39,6 +39,19 @@ int mt7996_run(struct mt7996_phy *phy)
 	if (ret)
 		goto disable_radio;
 
+	if (phy->sr.esr_req) {
+		ret = mt7996_mcu_sr_cmd(phy, UNI_CMD_SR_HW_ESR_ENABLE,
+					phy->sr.esr_req - 1, false);
+		if (ret)
+			dev_warn(dev->mt76.dev, "enhanced SR not set (%d)\n", ret);
+	}
+
+	if (phy->scs_req) {
+		ret = mt7996_mcu_set_scs(phy, phy->scs_req - 1);
+		if (ret)
+			dev_warn(dev->mt76.dev, "SCS not set (%d)\n", ret);
+	}
+
 	set_bit(MT76_STATE_RUNNING, &phy->mt76->state);
 
 	ieee80211_queue_delayed_work(dev->mphy.hw, &phy->mt76->mac_work,
@@ -827,6 +840,9 @@ int mt7996_set_channel(struct mt76_phy *mphy)
 				      ret);
 	}
 
+	if (!mphy->offchannel)
+		mt7996_pp_recheck(phy);
+
 	ret = mt7996_dfs_init_radar_detector(phy);
 	mt7996_mac_cca_stats_reset(phy);
 
@@ -1239,6 +1255,12 @@ mt7996_link_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			mt7996_get_rates_table(phy, info, true, false);
 
 		mt7996_link_beacon_update(hw, vif, info, link, phy);
+
+		/* a finished channel switch: the card's latest puncturing
+		 * choice may still differ from what is now advertised
+		 */
+		if (!info->csa_active)
+			mt7996_pp_recheck(phy);
 	}
 
 	if (changed & (BSS_CHANGED_UNSOL_BCAST_PROBE_RESP |

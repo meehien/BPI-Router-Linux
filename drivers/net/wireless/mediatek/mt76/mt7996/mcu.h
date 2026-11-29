@@ -399,6 +399,7 @@ enum {
 	MCU_WA_PARAM_PDMA_RX = 0x04,
 	MCU_WA_PARAM_CPU_UTIL = 0x0b,
 	MCU_WA_PARAM_RED = 0x0e,
+	MCU_WA_PARAM_RED_CONFIG = 0x40,
 	MCU_WA_PARAM_HW_PATH_HIF_VER = 0x2f,
 };
 
@@ -1058,8 +1059,10 @@ enum {
 
 enum {
 	UNI_VOW_DRR_CTRL,
+	UNI_VOW_FEATURE_CTRL,
 	UNI_VOW_RX_AT_AIRTIME_EN = 0x0b,
 	UNI_VOW_RX_AT_AIRTIME_CLR_EN = 0x0e,
+	UNI_VOW_RED_ENABLE = 0x18,
 };
 
 enum {
@@ -1094,11 +1097,84 @@ enum{
 	UNI_CMD_SR_SET_SRG_BITMAP = 0x80,
 	UNI_CMD_SR_SET_PARAM = 0xc1,
 	UNI_CMD_SR_SET_SIGA = 0xd0,
+	UNI_CMD_SR_SW_SD = 0x84,
+	UNI_CMD_SR_HW_IND = 0xcb,
+	UNI_CMD_SR_HW_ESR_ENABLE = 0xda,
 };
 
 enum {
 	UNI_CMD_PP_EN_CTRL,
 };
+
+enum {
+	UNI_EVENT_PP_DSCB_IE = 2,
+	UNI_EVENT_PP_CSA_DSCB_IE,
+};
+
+/* the firmware's choice of disabled subchannels (PPNotifyDscbUpdate) */
+struct mt7996_mcu_pp_dscb_event {
+	struct mt7996_mcu_rxd rxd;
+
+	u8 __rsv1[4];
+
+	__le16 tag;
+	__le16 len;
+	u8 band_idx;
+	u8 omac_idx;
+	u8 new_dscb;
+	u8 __rsv2;
+	__le16 punct_bitmap;
+	u8 __rsv3[2];
+} __packed;
+
+enum {
+	UNI_CMD_SCS_SEND_DATA,
+	UNI_CMD_SCS_ENABLE = 0x3,
+};
+
+enum {
+	UNI_EVENT_SR_CFG_SR_ENABLE = 0x1,
+	UNI_EVENT_SR_SW_SD = 0x83,
+	UNI_EVENT_SR_HW_IND = 0xc9,
+	UNI_EVENT_SR_HW_ESR_ENABLE = 0xd8,
+};
+
+struct mt7996_mcu_sr_sd_tlv {
+	u8 __rsv[16];
+	__le32 sr_tx_airtime;
+	__le32 obss_airtime;
+	__le32 my_tx_airtime;
+	__le32 my_rx_airtime;
+	__le32 channel_busy_time;
+	__le32 total_airtime;
+	__le32 total_airtime_ratio;
+	__le32 obss_airtime_ratio;
+	u8 rule;
+	u8 __rsv2[59];
+} __packed;
+
+struct mt7996_mcu_sr_event {
+	struct mt7996_mcu_rxd rxd;
+
+	u8 band_idx;
+	u8 __rsv[3];
+
+	__le16 tag;
+	__le16 len;
+
+	union {
+		__le32 value;
+		struct {
+			__le16 non_srg_valid_cnt;
+			u8 __rsv[4];
+			__le16 inter_bss_ppdu_cnt;
+			u8 __rsv2[4];
+			__le32 sr_ampdu_mpdu_cnt;
+			__le32 sr_ampdu_mpdu_acked_cnt;
+		} __packed ind;
+		struct mt7996_mcu_sr_sd_tlv sd[3];
+	};
+} __packed;
 
 enum {
 	UNI_CMD_THERMAL_PROTECT_ENABLE = 0x6,

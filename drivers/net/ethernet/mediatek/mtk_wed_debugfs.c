@@ -5,6 +5,7 @@
 #include <linux/soc/mediatek/mtk_wed.h>
 #include "mtk_wed.h"
 #include "mtk_wed_regs.h"
+#include "mtk_wed_wo.h"
 
 struct reg_dump {
 	const char *name;
@@ -784,6 +785,108 @@ wed_rro_show(struct seq_file *s, void *data)
 }
 DEFINE_SHOW_ATTRIBUTE(wed_rro);
 
+/* WO firmware (mt7988_wo_*.bin 20230218): the heartbeat timer writes the FreeRTOS tick count to its cpuboot
+ * block + 0x200 once every 1000 ticks; the firmware writes its state (enum mtk_wed_wo_done_state) to SCR0 + 4.
+ */
+#define MTK_WED_WO_HEARTBEAT		0x200
+
+static int
+wed_wo_show(struct seq_file *s, void *data)
+{
+	struct mtk_wed_hw *hw = s->private;
+	struct mtk_wed_wo *wo = hw->wed_wo;
+	unsigned int val;
+
+	if (!wo) {
+		seq_puts(s, "wo: not running\n");
+		return 0;
+	}
+
+	if (wo->boot_regmap && !regmap_read(wo->boot_regmap, MTK_WED_WO_HEARTBEAT, &val))
+		seq_printf(s, "heartbeat: %u\n", val);
+	else
+		seq_puts(s, "heartbeat: n/a\n");
+
+	if (!regmap_read(hw->regs, MTK_WED_SCR0 + 4 * MTK_WED_DUMMY_CR_WO_STATUS, &val))
+		seq_printf(s, "state: %u\n", val);
+	seq_printf(s, "irq_mask: 0x%08x\n", wo->mmio.irq_mask);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(wed_wo);
+
+/* Commands that only read or print (through the firmware log) or change logging: everything that changes
+ * the data path (WED_CFG, STA_REC, CHANGE_STATE, RRO_SER, RXCNT_CTRL, SET_CAP, ...) is refused.
+ */
+static bool
+mtk_wed_wo_cmd_allowed(int cmd)
+{
+	switch (cmd) {
+	case MTK_WED_WO_CMD_DBG_INFO:
+	case MTK_WED_WO_CMD_DEV_INFO_DUMP:
+	case MTK_WED_WO_CMD_BSS_INFO_DUMP:
+	case MTK_WED_WO_CMD_STA_REC_DUMP:
+	case MTK_WED_WO_CMD_BA_INFO_DUMP:
+	case MTK_WED_WO_CMD_FBCMD_Q_DUMP:
+	case MTK_WED_WO_CMD_FW_LOG_CTRL:
+	case MTK_WED_WO_CMD_LOG_FLUSH:
+	case MTK_WED_WO_CMD_CPU_STATS_ENABLE:
+	case MTK_WED_WO_CMD_CPU_STATS_DUMP:
+	case MTK_WED_WO_CMD_STA_BA_DUMP:
+	case MTK_WED_WO_CMD_BA_CTRL_DUMP:
+	case MTK_WED_WO_CMD_CCIF_RING_DUMP:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* "<cmd> [arg...]": up to 8 u32 arguments, sent little endian; the firmware prints its answer through its
+ * log (route it to the kernel log first with FW_LOG_CTRL 2, cmd 12).
+ */
+static ssize_t
+wed_wo_cmd_write(struct file *file, const char __user *ubuf, size_t count, loff_t *ppos)
+{
+	struct mtk_wed_hw *hw = file->private_data;
+	struct mtk_wed_wo *wo = hw->wed_wo;
+	__le32 args[8];
+	char buf[128], *p, *tok;
+	int cmd, n = 0, ret;
+	u32 v;
+
+	if (!wo)
+		return -ENODEV;
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+
+	p = strim(buf);
+	tok = strsep(&p, " \t");
+	if (!tok || kstrtoint(tok, 0, &cmd))
+		return -EINVAL;
+	if (!mtk_wed_wo_cmd_allowed(cmd))
+		return -EPERM;
+	while ((tok = strsep(&p, " \t"))) {
+		if (!*tok)
+			continue;
+		if (n == ARRAY_SIZE(args) || kstrtou32(tok, 0, &v))
+			return -EINVAL;
+		args[n++] = cpu_to_le32(v);
+	}
+
+	ret = mtk_wed_mcu_send_msg(wo, MTK_WED_MODULE_ID_WO, cmd, args, n * sizeof(args[0]), true);
+
+	return ret ? ret : count;
+}
+
+static const struct file_operations wed_wo_cmd_fops = {
+	.write = wed_wo_cmd_write,
+	.open = simple_open,
+	.llseek = default_llseek,
+};
+
 static int
 wed_hw_cfg_show(struct seq_file *s, void *data)
 {
@@ -955,6 +1058,10 @@ void mtk_wed_hw_add_debugfs(struct mtk_wed_hw *hw)
 						   &wed_rtqm_fops);
 			debugfs_create_file_unsafe("rro", 0400, dir, hw,
 						   &wed_rro_fops);
+			debugfs_create_file_unsafe("wo", 0400, dir, hw,
+						   &wed_wo_fops);
+			debugfs_create_file_unsafe("wo_cmd", 0200, dir, hw,
+						   &wed_wo_cmd_fops);
 		}
 	}
 }

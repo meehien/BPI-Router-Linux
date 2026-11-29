@@ -141,6 +141,23 @@ enum offs_rev {
 
 #define MT_RRO_DBG_RDAT_DW(_n)			MT_RRO_TOP(0xf0 + (_n) * 0x4)
 
+#define MT_RRO_STATISTIC(_n)			MT_RRO_TOP(0x180 + (_n) * 0x4)
+#define MT_RRO_STATISTIC_NUM			12
+
+/* BA session table entry, read through MT_RRO_DBG_RD_CTRL */
+#define MT_RRO_BA_DBG_ADDR(_sid)		(0x200 + ((_sid) >> 1))
+#define MT_RRO_BA_ACK_SN			GENMASK(11, 0)
+#define MT_RRO_BA_WIN_SZ			GENMASK(14, 12)
+#define MT_RRO_BA_BN				BIT(15)
+#define MT_RRO_BA_LAST_IN_SN			GENMASK(27, 16)
+#define MT_RRO_BA_BC				BIT(28)
+#define MT_RRO_BA_BD				BIT(29)
+#define MT_RRO_BA_SAT				BIT(30)
+#define MT_RRO_BA_CN				BIT(31)
+#define MT_RRO_BA_WITHIN_CNT			GENMASK(11, 0)
+#define MT_RRO_BA_TO_SEL			GENMASK(14, 12)
+#define MT_RRO_BA_LAST_IN_RXTIME		GENMASK(27, 16)
+
 #define MT_MCU_INT_EVENT			0x2108
 #define MT_MCU_INT_EVENT_DMA_STOPPED		BIT(0)
 #define MT_MCU_INT_EVENT_DMA_INIT		BIT(1)
@@ -833,6 +850,9 @@ enum offs_rev {
 #define MT_MCU_WM_EXCP_PC_LOG			MT_MCU_WM_EXCP(0x104)
 #define MT_MCU_WM_EXCP_LR_CTRL			MT_MCU_WM_EXCP(0x200)
 #define MT_MCU_WM_EXCP_LR_LOG			MT_MCU_WM_EXCP(0x204)
+#define MT_MCU_EXCP_CTRL_IDX			GENMASK(20, 16)
+/* the same block for WA on mt7996 */
+#define MT_MCU_WA_EXCP_BASE			0x890d0000
 
 /* CONN AFE CTL CON */
 #define MT_AFE_CTL_BASE				0x18043000

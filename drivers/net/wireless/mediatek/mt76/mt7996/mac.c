@@ -9,6 +9,7 @@
 #include "mt7996.h"
 #include "../dma.h"
 #include "mac.h"
+#include "mt7996_trace.h"
 #include "mcu.h"
 
 #define to_rssi(field, rcpi)	((FIELD_GET(field, rcpi) - 220) / 2)
@@ -465,6 +466,8 @@ mt7996_mac_fill_rx(struct mt7996_dev *dev, enum mt76_rxq_id q,
 
 	phy = mphy->priv;
 	status->phy_idx = mphy->band_idx;
+
+	trace_mt7996_fill_rx(mphy->priv, skb->data, skb->len);
 
 	if (!test_bit(MT76_STATE_RUNNING, &mphy->state))
 		return -EINVAL;
@@ -1116,8 +1119,10 @@ int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
 	t->skb = tx_info->skb;
 
 	id = mt76_token_consume(mdev, &t);
-	if (id < 0)
+	if (id < 0) {
+		mt76_dev_phy(mdev, wcid ? wcid->phy_idx : 0)->tx_dbg_stats.data[MT_TX_DROP_GET_TOKEN_FAIL]++;
 		return id;
+	}
 
 	/* Since the rules of HW MLD address translation are not fully
 	 * compatible with 802.11 EAPOL frame, we do the translation by
@@ -1473,8 +1478,16 @@ next:
 
 			count++;
 			txwi = mt76_token_release(mdev, msdu, &wake);
-			if (!txwi)
+			if (!txwi) {
+				/* WED frees its own tokens; anything else is unknown */
+				if (!mtk_wed_device_active(&mdev->mmio.wed) ||
+				    !in_range(msdu, mdev->mmio.wed.wlan.token_start,
+					      mdev->mmio.wed.wlan.nbuf))
+					trace_mt7996_mac_tx_free(dev,
+						MT7996_TXFREE_INVALID_MSDU_ID, data, len,
+						wcid ? wcid->idx : 0, msdu);
 				continue;
+			}
 
 			mt7996_txwi_free(dev, txwi, link_sta, wcid,
 					 &free_list);
@@ -1750,11 +1763,17 @@ void mt7996_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
 		mt7996_debugfs_rx_fw_monitor(dev, skb->data, skb->len);
 		dev_kfree_skb(skb);
 		break;
-	case PKT_TYPE_NORMAL:
+	case PKT_TYPE_NORMAL: {
+		struct mt76_phy *mphy = mt76_dev_phy(mdev,
+			le32_get_bits(rxd[1], MT_RXD1_NORMAL_BAND_IDX));
+
+		mt76_pkt_stat_inc(mphy->rx_dbg_stats, MT_RX_FROM_HW);
 		if (!mt7996_mac_fill_rx(dev, q, skb, info)) {
 			mt76_rx(&dev->mt76, q, skb);
 			return;
 		}
+		mphy->rx_dbg_stats.data[MT_RX_DROP_RXD_ERR]++;
+	}
 		fallthrough;
 	default:
 		dev_kfree_skb(skb);
@@ -3269,6 +3288,11 @@ void mt7996_mac_work(struct work_struct *work)
 		mphy->mac_work_count = 0;
 
 		mt7996_mac_update_stats(phy);
+
+		if (phy->scs_req == 2 && ++phy->scs_tick >= 2) {
+			phy->scs_tick = 0;
+			mt7996_mcu_scs_update(phy);
+		}
 
 		mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_RATE);
 		if (mtk_wed_device_active(&phy->dev->mt76.mmio.wed)) {

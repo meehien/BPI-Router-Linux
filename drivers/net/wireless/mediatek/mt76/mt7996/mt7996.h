@@ -435,13 +435,75 @@ struct mt7996_phy {
 	bool rdd_tx_paused;
 	bool offchan_bcn_stopped;
 	bool fw_offchannel;
+
+	/* the firmware's spatial reuse state, from MCU_UNI_EVENT_SR */
+	struct {
+		u32 enable;
+		u32 esr_enable;
+		u16 non_srg_valid;
+		u16 inter_bss_ppdu;
+		u32 sr_tx_mpdu;
+		u32 sr_tx_acked;
+		struct {
+			u32 sr_tx, obss, my_tx, my_rx, busy, total;
+			u32 total_ratio, obss_ratio;
+			u8 rule;
+		} sd;
+		unsigned long ts_enable, ts_esr, ts_ind, ts_sd;
+		/* enhanced SR set from debugfs (value + 1, 0 = untouched),
+		 * re-sent after a restart
+		 */
+		u8 esr_req;
+	} sr;
+
+	/* smart carrier sense, set from debugfs (value + 1, 0 = untouched) */
+	u8 scs_req;
+	u8 scs_tick;
+
+	/* MU modes for new station records, from debugfs (MT7996_MU_*);
+	 * 0 = mainline's choice
+	 */
+	u8 mu_req;
+
+	/* preamble puncturing: MT7996_PP_HOSTAPD (default) or _AUTO */
+	u8 pp_mode;
+	u16 pp_sent;
+	u16 pp_fw_bitmap;
+	unsigned long pp_fw_ts;
+	/* channel the auto command was last sent for */
+	struct ieee80211_channel *pp_auto_chan;
+	u32 pp_auto_cf1;
+	enum nl80211_chan_width pp_auto_width;
 };
+
+#define MT7996_PP_HOSTAPD		0
+#define MT7996_PP_AUTO			1
+
+#define MT7996_MU_OFDMA_DL		BIT(0)
+#define MT7996_MU_OFDMA_UL		BIT(1)
+#define MT7996_MU_MIMO_DL		BIT(2)
+#define MT7996_MU_MIMO_UL		BIT(3)
+#define MT7996_MU_SET			BIT(7)
 
 struct mt7996_dev {
 	union { /* must be first */
 		struct mt76_dev mt76;
 		struct mt76_phy mphy;
 	};
+
+	/* WM debug module and level for debugfs fw_debug_module / fw_debug_level */
+	u32 fw_dbg_module;
+	u8 fw_dbg_lv;
+
+	/* firmware airtime fairness (VOW ATF), on by default with WED */
+	bool atf_enable;
+
+	/* bands whose firmware puncturing choice is still to be reported */
+	struct work_struct pp_work;
+	unsigned long pp_pending;
+
+	/* BA session shown by debugfs rro_session */
+	u16 rro_dbg_sid;
 
 	struct mt7996_phy *radio_phy[MT7996_MAX_RADIOS];
 	struct wiphy_radio radios[MT7996_MAX_RADIOS];
@@ -858,6 +920,15 @@ int mt7996_mcu_wa_cmd(struct mt7996_dev *dev, int cmd, u32 a1, u32 a2, u32 a3);
 int mt7996_mcu_fw_log_2_host(struct mt7996_dev *dev, u8 type, u8 ctrl);
 int mt7996_mcu_fw_dbg_ctrl(struct mt7996_dev *dev, u32 module, u8 level);
 int mt7996_mcu_fw_debug_set(struct mt7996_dev *dev, u8 type, bool load);
+int mt7996_mcu_set_atf(struct mt7996_dev *dev, bool enable);
+int mt7996_mcu_sr_cmd(struct mt7996_phy *phy, u16 tag, u32 val, bool query);
+int mt7996_mcu_set_scs(struct mt7996_phy *phy, bool enable);
+int mt7996_mcu_set_pp(struct mt7996_phy *phy, bool fw_auto, u16 bitmap);
+int mt7996_mcu_pp_update(struct mt7996_phy *phy);
+int mt7996_mcu_pp_auto(struct mt7996_phy *phy);
+void mt7996_pp_recheck(struct mt7996_phy *phy);
+void mt7996_pp_work(struct work_struct *work);
+void mt7996_mcu_scs_update(struct mt7996_phy *phy);
 int mt7996_mcu_trigger_assert(struct mt7996_dev *dev);
 void mt7996_mcu_rx_event(struct mt7996_dev *dev, struct sk_buff *skb);
 void mt7996_mcu_exit(struct mt7996_dev *dev);
