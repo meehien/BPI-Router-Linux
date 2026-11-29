@@ -249,6 +249,12 @@ static void mtk_wed_wo_irq_tasklet(struct tasklet_struct *t)
 		mtk_wed_wo_rx_run_queue(wo, &wo->q_rx);
 		mtk_wed_wo_rx_complete(wo);
 	}
+
+	/* The firmware raises this on an assert or CPU exception and stops; nothing re-enables it, so it is
+	 * reported once per WO start.
+	 */
+	if (intr & MTK_WED_WO_EXCEPTION_INT_MASK)
+		dev_err(wo->hw->dev, "WO firmware exception (interrupt 0x%08x)\n", intr);
 }
 
 /* mtk wed wo hw queues */
