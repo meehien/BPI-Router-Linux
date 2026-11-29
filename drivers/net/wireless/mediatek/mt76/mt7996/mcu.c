@@ -2045,9 +2045,12 @@ mt7996_mcu_sta_amsdu_tlv(struct mt7996_dev *dev, struct sk_buff *skb,
 static void
 mt7996_mcu_sta_muru_tlv(struct mt7996_dev *dev, struct sk_buff *skb,
 			struct ieee80211_bss_conf *link_conf,
-			struct ieee80211_link_sta *link_sta)
+			struct ieee80211_link_sta *link_sta,
+			struct mt7996_vif_link *link)
 {
 	struct ieee80211_he_cap_elem *elem = &link_sta->he_cap.he_cap_elem;
+	struct mt7996_phy *phy = mt7996_vif_link_phy(link);
+	u8 mu = phy ? phy->mu_req : 0;
 	struct sta_rec_muru *muru;
 	struct tlv *tlv;
 
@@ -2063,6 +2066,14 @@ mt7996_mcu_sta_muru_tlv(struct mt7996_dev *dev, struct sk_buff *skb,
 			       link_conf->vht_mu_beamformer ||
 			       link_conf->vht_mu_beamformee;
 	muru->cfg.ofdma_dl_en = true;
+
+	/* debugfs mu: MediaTek's per-band muru_onoff */
+	if (mu & MT7996_MU_SET) {
+		muru->cfg.mimo_dl_en &= !!(mu & MT7996_MU_MIMO_DL);
+		muru->cfg.mimo_ul_en = !!(mu & MT7996_MU_MIMO_UL);
+		muru->cfg.ofdma_dl_en = !!(mu & MT7996_MU_OFDMA_DL);
+		muru->cfg.ofdma_ul_en = !!(mu & MT7996_MU_OFDMA_UL);
+	}
 
 	if (link_sta->vht_cap.vht_supported)
 		muru->mimo_dl.vht_mu_bfee =
@@ -3287,7 +3298,7 @@ int mt7996_mcu_add_sta(struct mt7996_dev *dev,
 		/* starec eht */
 		mt7996_mcu_sta_eht_tlv(skb, link_sta);
 		/* starec muru */
-		mt7996_mcu_sta_muru_tlv(dev, skb, link_conf, link_sta);
+		mt7996_mcu_sta_muru_tlv(dev, skb, link_conf, link_sta, link);
 
 		if (sta->mlo) {
 			mt7996_mcu_sta_mld_setup_tlv(dev, skb, link_conf->vif,
