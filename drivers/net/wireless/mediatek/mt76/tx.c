@@ -1025,6 +1025,20 @@ void __mt76_set_tx_blocked(struct mt76_dev *dev, bool blocked)
 }
 EXPORT_SYMBOL_GPL(__mt76_set_tx_blocked);
 
+#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+/* A host token that WED could also hand out: only these have to drain
+ * before WED takes its range (mt76_wed_offload_enable()).
+ */
+static bool mt76_token_in_wed_range(struct mt76_dev *dev, int token)
+{
+	struct mtk_wed_device *wed = &dev->mmio.wed;
+
+	return mtk_wed_device_active(wed) &&
+	       token >= wed->wlan.token_start &&
+	       token < wed->wlan.token_start + wed->wlan.nbuf;
+}
+#endif
+
 int mt76_token_consume(struct mt76_dev *dev, struct mt76_txwi_cache **ptxwi)
 {
 	int token;
@@ -1044,8 +1058,7 @@ int mt76_token_consume(struct mt76_dev *dev, struct mt76_txwi_cache **ptxwi)
 	}
 
 #ifdef CONFIG_NET_MEDIATEK_SOC_WED
-	if (mtk_wed_device_active(&dev->mmio.wed) &&
-	    token >= dev->mmio.wed.wlan.token_start)
+	if (mt76_token_in_wed_range(dev, token))
 		dev->wed_token_count++;
 #endif
 
@@ -1094,8 +1107,7 @@ mt76_token_release(struct mt76_dev *dev, int token, bool *wake)
 		}
 
 #ifdef CONFIG_NET_MEDIATEK_SOC_WED
-		if (mtk_wed_device_active(&dev->mmio.wed) &&
-		    token >= dev->mmio.wed.wlan.token_start &&
+		if (mt76_token_in_wed_range(dev, token) &&
 		    --dev->wed_token_count == 0)
 			wake_up(&dev->tx_wait);
 #endif
