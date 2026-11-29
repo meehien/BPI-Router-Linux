@@ -4167,6 +4167,121 @@ static int mt7996_mcu_set_red(struct mt7996_dev *dev)
 	return mt7996_mcu_wa_red_config(dev);
 }
 
+static int
+mt7996_mcu_set_vow_drr(struct mt7996_dev *dev, u8 band, u32 ctrl_id,
+		       const void *val, size_t len)
+{
+	struct {
+		u8 __rsv1[4];
+
+		__le16 tag;
+		__le16 len;
+		__le16 wlan_idx;
+		u8 band_idx;
+		u8 wmm_idx;
+		__le32 ctrl_id;
+		u8 val[8];
+		u8 __rsv2[4];
+	} __packed req = {
+		.tag = cpu_to_le16(UNI_VOW_DRR_CTRL),
+		.len = cpu_to_le16(sizeof(req) - 4),
+		.band_idx = band,
+		.ctrl_id = cpu_to_le32(ctrl_id),
+	};
+
+	memcpy(req.val, val, min(len, sizeof(req.val)));
+
+	return mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(VOW), &req,
+				 sizeof(req), true);
+}
+
+#define VOW_ATF_APPLY		(GENMASK(15, 0) | BIT(16) | BIT(20) | BIT(21) | \
+				 BIT(25) | BIT(28) | BIT(29) | BIT(30) | BIT(31))
+#define VOW_ATF_REFILL_32US	FIELD_PREP(GENMASK(18, 16), 5)
+#define VOW_ATF_WMM_FIRST	(BIT(20) | BIT(21))
+#define VOW_ATF_NO_GRP_CHANGE	BIT(28)
+#define VOW_ATF_ENABLE		BIT(29)
+#define VOW_ATF_TOKEN_REFILL	BIT(30)
+#define VOW_ATF_KEEP_QUANTUM	(BIT(2) | BIT(3))
+#define VOW_ATF_RESET_ON_SER	(BIT(24) | BIT(25) | FIELD_PREP(GENMASK(30, 26), 26))
+#define VOW_ATF_SCH_APPLY	BIT(6)
+
+static int
+mt7996_mcu_set_vow_feature(struct mt7996_dev *dev, u8 band, bool atf)
+{
+	struct {
+		u8 __rsv1[4];
+
+		__le16 tag;
+		__le16 len;
+		__le32 apply;
+		__le32 apply_time_token;
+		__le32 apply_len_token;
+		u8 band_idx;
+		u8 __rsv2[7];
+		__le32 ctrl;
+		__le32 time_token;
+		__le32 len_token;
+		__le32 atf_ctrl;
+		__le32 sch_ctrl;
+	} __packed req = {
+		.tag = cpu_to_le16(UNI_VOW_FEATURE_CTRL),
+		.len = cpu_to_le16(sizeof(req) - 4),
+		.apply = cpu_to_le32(VOW_ATF_APPLY),
+		.apply_time_token = cpu_to_le32(0xffff),
+		.apply_len_token = cpu_to_le32(0xffff),
+		.band_idx = band,
+		/* bandwidth control (BWC) stays off, as in MediaTek's driver */
+		.ctrl = cpu_to_le32(GENMASK(15, 0) | VOW_ATF_REFILL_32US |
+				    VOW_ATF_WMM_FIRST | VOW_ATF_NO_GRP_CHANGE |
+				    VOW_ATF_TOKEN_REFILL |
+				    (atf ? VOW_ATF_ENABLE : 0)),
+		.atf_ctrl = cpu_to_le32(VOW_ATF_KEEP_QUANTUM |
+					VOW_ATF_RESET_ON_SER),
+		/* scheduling follows the policy, shared round-robin */
+		.sch_ctrl = cpu_to_le32(VOW_ATF_SCH_APPLY),
+	};
+
+	return mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(VOW), &req,
+				 sizeof(req), true);
+}
+
+/* Offloaded (WED) traffic never passes mac80211's airtime scheduler, so the
+ * card's own DRR scheduler is what shares airtime between its stations.
+ * Turn on its airtime fairness with MediaTek's values (deficit bound 64,
+ * quantum levels 6..36 in 256 us units), as their mt7996 does when WED is
+ * active; off means deficit bound 1 and ATF off.
+ */
+int mt7996_mcu_set_atf(struct mt7996_dev *dev, bool enable)
+{
+#define VOW_DRR_CTRL_AIRTIME_DEFICIT_BOUND	0x10
+#define VOW_DRR_CTRL_AIRTIME_QUANTUM_ALL	0x28
+	static const u8 quantum[8] = { 6, 12, 16, 20, 24, 28, 32, 36 };
+	__le32 deficit = cpu_to_le32(enable ? 64 : 1);
+	u8 band;
+	int ret;
+
+	for (band = MT_BAND0; mt7996_band_valid(dev, band); band++) {
+		ret = mt7996_mcu_set_vow_drr(dev, band,
+					     VOW_DRR_CTRL_AIRTIME_DEFICIT_BOUND,
+					     &deficit, sizeof(deficit));
+		if (ret)
+			return ret;
+
+		ret = mt7996_mcu_set_vow_drr(dev, band,
+					     VOW_DRR_CTRL_AIRTIME_QUANTUM_ALL,
+					     quantum, sizeof(quantum));
+		if (ret)
+			return ret;
+
+		ret = mt7996_mcu_set_vow_feature(dev, band, enable);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
 int mt7996_mcu_init_firmware(struct mt7996_dev *dev)
 {
 	int ret;
@@ -4210,13 +4325,26 @@ int mt7996_mcu_init_firmware(struct mt7996_dev *dev)
 		return ret;
 
 	ret = mt7996_mcu_set_red(dev);
-	if (!ret || !mtk_wed_device_active(&dev->mt76.mmio.wed))
+	if (ret && mtk_wed_device_active(&dev->mt76.mmio.wed)) {
+		/* RED is an optimisation: run without it rather than without Wi-Fi */
+		dev_warn(dev->mt76.dev, "RED not enabled (%d), running without it\n", ret);
+		ret = mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
+					MCU_WA_PARAM_RED, 0, 0);
+	}
+	if (ret)
 		return ret;
 
-	/* RED is an optimisation: run without it rather than without Wi-Fi */
-	dev_warn(dev->mt76.dev, "RED not enabled (%d), running without it\n", ret);
-	return mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
-				 MCU_WA_PARAM_RED, 0, 0);
+	/* so is airtime fairness; this also restores it after a restart */
+	if (dev->atf_enable) {
+		ret = mt7996_mcu_set_atf(dev, true);
+		if (ret) {
+			dev_warn(dev->mt76.dev,
+				 "airtime fairness not enabled (%d)\n", ret);
+			dev->atf_enable = false;
+		}
+	}
+
+	return 0;
 }
 
 int mt7996_mcu_init(struct mt7996_dev *dev)
