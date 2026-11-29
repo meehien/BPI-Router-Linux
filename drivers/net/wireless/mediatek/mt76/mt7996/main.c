@@ -39,6 +39,13 @@ int mt7996_run(struct mt7996_phy *phy)
 	if (ret)
 		goto disable_radio;
 
+	if (phy->sr.esr_req) {
+		ret = mt7996_mcu_sr_cmd(phy, UNI_CMD_SR_HW_ESR_ENABLE,
+					phy->sr.esr_req - 1, false);
+		if (ret)
+			dev_warn(dev->mt76.dev, "enhanced SR not set (%d)\n", ret);
+	}
+
 	set_bit(MT76_STATE_RUNNING, &phy->mt76->state);
 
 	ieee80211_queue_delayed_work(dev->mphy.hw, &phy->mt76->mac_work,

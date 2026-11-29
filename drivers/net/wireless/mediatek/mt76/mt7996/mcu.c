@@ -1046,6 +1046,97 @@ mt7996_mcu_rx_ps_sync(struct mt7996_dev *dev, struct sk_buff *skb)
 }
 
 static void
+mt7996_mcu_rx_sr_event(struct mt7996_dev *dev, struct sk_buff *skb)
+{
+	struct mt7996_mcu_sr_event *e = (void *)skb->data;
+	size_t hdr = offsetof(struct mt7996_mcu_sr_event, value);
+	struct mt7996_phy *phy;
+	struct mt76_phy *mphy;
+	unsigned int i;
+
+	if (skb->len < hdr || e->band_idx >= __MT_MAX_BAND)
+		return;
+
+	mphy = dev->mt76.phys[e->band_idx];
+	if (!mphy)
+		return;
+	phy = mphy->priv;
+
+	switch (le16_to_cpu(e->tag)) {
+	case UNI_EVENT_SR_CFG_SR_ENABLE:
+		if (skb->len < hdr + sizeof(e->value))
+			return;
+		phy->sr.enable = le32_to_cpu(e->value);
+		phy->sr.ts_enable = jiffies;
+		break;
+	case UNI_EVENT_SR_HW_ESR_ENABLE:
+		if (skb->len < hdr + sizeof(e->value))
+			return;
+		phy->sr.esr_enable = le32_to_cpu(e->value);
+		phy->sr.ts_esr = jiffies;
+		break;
+	case UNI_EVENT_SR_HW_IND:
+		if (skb->len < hdr + sizeof(e->ind))
+			return;
+		phy->sr.non_srg_valid = le16_to_cpu(e->ind.non_srg_valid_cnt);
+		phy->sr.inter_bss_ppdu = le16_to_cpu(e->ind.inter_bss_ppdu_cnt);
+		phy->sr.sr_tx_mpdu = le32_to_cpu(e->ind.sr_ampdu_mpdu_cnt);
+		phy->sr.sr_tx_acked = le32_to_cpu(e->ind.sr_ampdu_mpdu_acked_cnt);
+		phy->sr.ts_ind = jiffies;
+		break;
+	case UNI_EVENT_SR_SW_SD:
+		i = e->band_idx;
+		if (i >= ARRAY_SIZE(e->sd) ||
+		    skb->len < hdr + (i + 1) * sizeof(e->sd[0]))
+			return;
+		phy->sr.sd.sr_tx = le32_to_cpu(e->sd[i].sr_tx_airtime);
+		phy->sr.sd.obss = le32_to_cpu(e->sd[i].obss_airtime);
+		phy->sr.sd.my_tx = le32_to_cpu(e->sd[i].my_tx_airtime);
+		phy->sr.sd.my_rx = le32_to_cpu(e->sd[i].my_rx_airtime);
+		phy->sr.sd.busy = le32_to_cpu(e->sd[i].channel_busy_time);
+		phy->sr.sd.total = le32_to_cpu(e->sd[i].total_airtime);
+		phy->sr.sd.total_ratio = le32_to_cpu(e->sd[i].total_airtime_ratio);
+		phy->sr.sd.obss_ratio = le32_to_cpu(e->sd[i].obss_airtime_ratio);
+		phy->sr.sd.rule = e->sd[i].rule;
+		phy->sr.ts_sd = jiffies;
+		break;
+	default:
+		break;
+	}
+}
+
+/* One spatial reuse command or query for the band (MediaTek's
+ * mt7996_mcu_set_sr_enable()). A set is answered by the usual result; a
+ * query (sent without waiting) by an MCU_UNI_EVENT_SR event, stored by
+ * mt7996_mcu_rx_sr_event().
+ */
+int mt7996_mcu_sr_cmd(struct mt7996_phy *phy, u16 tag, u32 val, bool query)
+{
+	struct {
+		u8 band_idx;
+		u8 __rsv[3];
+
+		__le16 tag;
+		__le16 len;
+
+		__le32 val;
+	} __packed req = {
+		.band_idx = phy->mt76->band_idx,
+		.tag = cpu_to_le16(tag),
+		.len = cpu_to_le16(sizeof(req) - 4),
+		.val = cpu_to_le32(val),
+	};
+
+	if (query)
+		return mt76_mcu_send_msg(&phy->dev->mt76,
+					 MCU_WM_UNI_CMD_QUERY(SR), &req,
+					 sizeof(req), false);
+
+	return mt76_mcu_send_msg(&phy->dev->mt76, MCU_WM_UNI_CMD(SR), &req,
+				 sizeof(req), true);
+}
+
+static void
 mt7996_mcu_uni_rx_unsolicited_event(struct mt7996_dev *dev, struct sk_buff *skb)
 {
 	struct mt7996_mcu_rxd *rxd = (struct mt7996_mcu_rxd *)skb->data;
@@ -1086,6 +1177,15 @@ void mt7996_mcu_rx_event(struct mt7996_dev *dev, struct sk_buff *skb)
 
 	trace_mt7996_mcu_event(dev, rxd->option & MCU_UNI_CMD_UNSOLICITED_EVENT,
 			       rxd->eid, rxd->ext_eid, skb->data, skb->len);
+
+	/* WM answers an SR query with an SR event carrying the query's
+	 * header, which nobody waits for: take it whatever its flags.
+	 */
+	if (rxd->eid == MCU_UNI_EVENT_SR) {
+		mt7996_mcu_rx_sr_event(dev, skb);
+		dev_kfree_skb(skb);
+		return;
+	}
 
 	if (rxd->option & MCU_UNI_CMD_UNSOLICITED_EVENT) {
 		mt7996_mcu_uni_rx_unsolicited_event(dev, skb);
