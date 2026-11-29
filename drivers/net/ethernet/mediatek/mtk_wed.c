@@ -766,6 +766,8 @@ mtk_wed_free_tx_buffer(struct mtk_wed_device *dev)
 
 free_pagelist:
 	kfree(page_list);
+	dev->tx_buf_ring.pages = NULL;
+	dev->tx_buf_ring.desc = NULL;
 }
 
 static int
@@ -1834,23 +1836,33 @@ mtk_wed_reset_dma(struct mtk_wed_device *dev)
 			MTK_WED_WDMA_GLO_CFG_RST_INIT_COMPLETE);
 	}
 
-	/* 3. reset WED WPDMA tx */
+	/* 3. reset WED tx free agent and tx buffer manager */
 	wed_clr(dev, MTK_WED_CTRL, MTK_WED_CTRL_WED_TX_FREE_AGENT_EN);
+	mtk_wed_poll_busy(dev, MTK_WED_CTRL,
+			  MTK_WED_CTRL_WED_TX_FREE_AGENT_BUSY);
 
-	for (i = 0; i < 100; i++) {
-		if (mtk_wed_is_v1(dev->hw))
-			val = FIELD_GET(MTK_WED_TX_BM_INTF_TKFIFO_FDEP,
-					wed_r32(dev, MTK_WED_TX_BM_INTF));
-		else
-			val = FIELD_GET(MTK_WED_TX_TKID_INTF_TKFIFO_FDEP,
-					wed_r32(dev, MTK_WED_TX_TKID_INTF));
-		if (val == 0x40)
-			break;
-	}
+	/* wait until every token is back in the token FIFO */
+	if (mtk_wed_is_v1(dev->hw))
+		read_poll_timeout(wed_r32, val,
+				  FIELD_GET(MTK_WED_TX_BM_INTF_TKFIFO_FDEP, val) == 0x40,
+				  100, 20000, false, dev, MTK_WED_TX_BM_INTF);
+	else
+		read_poll_timeout(wed_r32, val,
+				  FIELD_GET(MTK_WED_TX_TKID_INTF_TKFIFO_FDEP, val) == 0x200,
+				  100, 20000, false, dev, MTK_WED_TX_TKID_INTF);
 
 	mtk_wed_reset(dev, MTK_WED_RESET_TX_FREE_AGENT);
 	wed_clr(dev, MTK_WED_CTRL, MTK_WED_CTRL_WED_TX_BM_EN);
 	mtk_wed_reset(dev, MTK_WED_RESET_TX_BM);
+	mtk_wed_poll_busy(dev, MTK_WED_CTRL, MTK_WED_CTRL_WED_TX_BM_BUSY);
+
+	/* v3 hands buffers to the tx path from this pool: start from a clean one */
+	if (mtk_wed_is_v3_or_greater(dev->hw)) {
+		mtk_wed_free_tx_buffer(dev);
+		if (mtk_wed_tx_buffer_alloc(dev))
+			dev_err(dev->hw->dev, "wed%d: tx buffer pool realloc failed\n",
+				dev->hw->index);
+	}
 
 	/* 4. reset WED WPDMA tx */
 	busy = mtk_wed_poll_busy(dev, MTK_WED_WPDMA_GLO_CFG,
