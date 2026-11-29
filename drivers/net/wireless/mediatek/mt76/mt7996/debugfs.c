@@ -1060,6 +1060,125 @@ static const struct file_operations fops_wa_trace = {
 	.llseek = default_llseek,
 };
 
+/* the per-packet tx/rx counters of tx_drop_stats / rx_drop_stats: 1 counts
+ * from now on, 0 stops (zero cost while off); drop counters always count
+ */
+static int mt7996_count_packets_set(void *data, u64 val)
+{
+	if (val > 1)
+		return -EINVAL;
+
+	if (val)
+		static_branch_enable(&mt76_pkt_stats_key);
+	else
+		static_branch_disable(&mt76_pkt_stats_key);
+
+	return 0;
+}
+
+static int mt7996_count_packets_get(void *data, u64 *val)
+{
+	*val = static_key_enabled(&mt76_pkt_stats_key);
+
+	return 0;
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(fops_count_packets, mt7996_count_packets_get,
+			 mt7996_count_packets_set, "%llu\n");
+
+static int mt7996_tx_drop_stats_show(struct seq_file *s, void *data)
+{
+	static const char * const names[MT_TX_DEBUG_STATS_MAX] = {
+		[MT_TX_FROM_MAC80211] = "mt76_tx (no txq)",
+		[MT_TX_TO_HW] = "to hw",
+		[MT_TX_DROP_IN_TESTMODE] = "drop: in testmode",
+		[MT_TX_DROP_STOPPED_QUEUE] = "drop: stopped queue",
+		[MT_TX_DROP_RESET_STATE] = "drop: reset state",
+		[MT_TX_DROP_GET_TXWI_FAIL] = "drop: no txwi",
+		[MT_TX_DROP_DMA_FAIL] = "drop: dma map",
+		[MT_TX_DROP_AGG_EXCEEDED] = "drop: too many frags",
+		[MT_TX_DROP_RING_FULL] = "drop: ring full",
+		[MT_TX_DROP_GET_TOKEN_FAIL] = "drop: no token",
+	};
+	struct mt7996_dev *dev = s->private;
+	int i, b;
+
+	seq_printf(s, "%-24s", "");
+	for (b = 0; b < __MT_MAX_BAND; b++)
+		seq_printf(s, "%12s%d", "band", b);
+	seq_puts(s, "\n");
+	for (i = 0; i < MT_TX_DEBUG_STATS_MAX; i++) {
+		seq_printf(s, "%-24s", names[i]);
+		for (b = 0; b < __MT_MAX_BAND; b++) {
+			struct mt76_phy *mphy = dev->mt76.phys[b];
+
+			seq_printf(s, "%13u", mphy ? mphy->tx_dbg_stats.data[i] : 0);
+		}
+		seq_puts(s, "\n");
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mt7996_tx_drop_stats);
+
+static int mt7996_rx_drop_stats_show(struct seq_file *s, void *data)
+{
+	static const char * const phy_names[MT_RX_DEBUG_STATS_PER_PHY_MAX] = {
+		[MT_RX_FROM_HW] = "from hw",
+		[MT_RX_TO_MAC80211] = "to mac80211",
+		[MT_RX_DROP_RXD_ERR] = "drop: bad rxd",
+		[MT_RX_DROP_STATE_ERR] = "drop: phy not running",
+	};
+	static const char * const q_names[MT_RX_DEBUG_STATS_PER_Q_MAX] = {
+		[MT_RX_DROP_DMAD_RRO_REPEAT] = "rro repeat",
+		[MT_RX_DROP_DMAD_RRO_OLDPKT] = "rro old packet",
+		[MT_RX_DROP_DMAD_RRO_PN_CHK_FAIL] = "rro pn check",
+		[MT_RX_DROP_DMAD_HW_DROP] = "hw drop flag",
+		[MT_RX_DROP_DMAD_TOKEN_NOT_FOUND] = "token not found",
+		[MT_RX_DROP_DMAD_GET_TOKEN_FAIL] = "no rx token",
+		[MT_RX_DROP_DMAD_GET_RXWI_FAIL] = "no rxwi",
+		[MT_RX_DROP_FRAG] = "fragment",
+		[MT_RX_DROP_BUILD_SKB_FAIL] = "build skb",
+	};
+	struct mt7996_dev *dev = s->private;
+	int i, b;
+
+	seq_printf(s, "%-24s", "");
+	for (b = 0; b < __MT_MAX_BAND; b++)
+		seq_printf(s, "%12s%d", "band", b);
+	seq_puts(s, "\n");
+	for (i = 0; i < MT_RX_DEBUG_STATS_PER_PHY_MAX; i++) {
+		seq_printf(s, "%-24s", phy_names[i]);
+		for (b = 0; b < __MT_MAX_BAND; b++) {
+			struct mt76_phy *mphy = dev->mt76.phys[b];
+
+			seq_printf(s, "%13u", mphy ? mphy->rx_dbg_stats.data[i] : 0);
+		}
+		seq_puts(s, "\n");
+	}
+
+	seq_puts(s, "\nrx queue drops (by hw ring index):\n");
+	for (b = 0; b < __MT_RXQ_MAX; b++) {
+		struct mt76_queue *q = &dev->mt76.q_rx[b];
+		bool any = false;
+
+		if (!q->ndesc)
+			continue;
+		for (i = 0; i < MT_RX_DEBUG_STATS_PER_Q_MAX; i++)
+			any |= !!q->rx_drop[i];
+		if (!any)
+			continue;
+		seq_printf(s, "ring %u:", q->hw_idx);
+		for (i = 0; i < MT_RX_DEBUG_STATS_PER_Q_MAX; i++)
+			if (q->rx_drop[i])
+				seq_printf(s, " %s %u;", q_names[i], q->rx_drop[i]);
+		seq_puts(s, "\n");
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mt7996_rx_drop_stats);
+
 int mt7996_init_debugfs(struct mt7996_dev *dev)
 {
 	struct dentry *dir;
@@ -1077,6 +1196,9 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
 	debugfs_create_file("fw_debug_wa", 0600, dir, dev, &fops_fw_debug_wa);
 	debugfs_create_file_unsafe("wa_query", 0200, dir, dev, &fops_wa_query);
 	debugfs_create_file("ac_queue_cap", 0200, dir, dev, &fops_ac_queue_cap);
+	debugfs_create_file("tx_drop_stats", 0400, dir, dev, &mt7996_tx_drop_stats_fops);
+	debugfs_create_file("rx_drop_stats", 0400, dir, dev, &mt7996_rx_drop_stats_fops);
+	debugfs_create_file("count_packets", 0600, dir, dev, &fops_count_packets);
 	debugfs_create_file("wa_trace", 0200, dir, dev, &fops_wa_trace);
 	debugfs_create_file("fw_debug_bin", 0600, dir, dev, &fops_fw_debug_bin);
 	/* TODO: wm fw cpu utilization */

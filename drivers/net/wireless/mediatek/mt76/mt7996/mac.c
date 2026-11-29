@@ -1116,8 +1116,10 @@ int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
 	t->skb = tx_info->skb;
 
 	id = mt76_token_consume(mdev, &t);
-	if (id < 0)
+	if (id < 0) {
+		mt76_dev_phy(mdev, wcid ? wcid->phy_idx : 0)->tx_dbg_stats.data[MT_TX_DROP_GET_TOKEN_FAIL]++;
 		return id;
+	}
 
 	/* Since the rules of HW MLD address translation are not fully
 	 * compatible with 802.11 EAPOL frame, we do the translation by
@@ -1750,11 +1752,17 @@ void mt7996_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
 		mt7996_debugfs_rx_fw_monitor(dev, skb->data, skb->len);
 		dev_kfree_skb(skb);
 		break;
-	case PKT_TYPE_NORMAL:
+	case PKT_TYPE_NORMAL: {
+		struct mt76_phy *mphy = mt76_dev_phy(mdev,
+			le32_get_bits(rxd[1], MT_RXD1_NORMAL_BAND_IDX));
+
+		mt76_pkt_stat_inc(mphy->rx_dbg_stats, MT_RX_FROM_HW);
 		if (!mt7996_mac_fill_rx(dev, q, skb, info)) {
 			mt76_rx(&dev->mt76, q, skb);
 			return;
 		}
+		mphy->rx_dbg_stats.data[MT_RX_DROP_RXD_ERR]++;
+	}
 		fallthrough;
 	default:
 		dev_kfree_skb(skb);
