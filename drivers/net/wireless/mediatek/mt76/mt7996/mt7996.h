@@ -443,6 +443,10 @@ struct mt7996_dev {
 		struct mt76_phy mphy;
 	};
 
+	/* WM debug module and level for debugfs fw_debug_module / fw_debug_level */
+	u32 fw_dbg_module;
+	u8 fw_dbg_lv;
+
 	struct mt7996_phy *radio_phy[MT7996_MAX_RADIOS];
 	struct wiphy_radio radios[MT7996_MAX_RADIOS];
 	struct wiphy_radio_freq_range radio_freqs[MT7996_MAX_RADIOS];
