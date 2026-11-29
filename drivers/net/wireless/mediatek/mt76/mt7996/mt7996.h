@@ -459,7 +459,18 @@ struct mt7996_phy {
 	/* smart carrier sense, set from debugfs (value + 1, 0 = untouched) */
 	u8 scs_req;
 	u8 scs_tick;
+
+	/* MU modes for new station records, from debugfs (MT7996_MU_*);
+	 * 0 = mainline's choice
+	 */
+	u8 mu_req;
 };
+
+#define MT7996_MU_OFDMA_DL		BIT(0)
+#define MT7996_MU_OFDMA_UL		BIT(1)
+#define MT7996_MU_MIMO_DL		BIT(2)
+#define MT7996_MU_MIMO_UL		BIT(3)
+#define MT7996_MU_SET			BIT(7)
 
 struct mt7996_dev {
 	union { /* must be first */
