@@ -1345,6 +1345,8 @@ static int mt7996_init_hardware(struct mt7996_dev *dev)
 
 	set_bit(MT76_STATE_INITIALIZED, &dev->mphy.state);
 
+	dev->atf_enable = mtk_wed_device_active(&dev->mt76.mmio.wed);
+
 	ret = mt7996_mcu_init(dev);
 	if (ret)
 		goto error;
