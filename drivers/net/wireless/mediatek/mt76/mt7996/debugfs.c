@@ -701,6 +701,81 @@ static const struct file_operations fops_amsdu_para = {
 	.llseek = default_llseek,
 };
 
+/* Preamble puncturing per band: "<band> <0|1>", 0 = hostapd's bitmap
+ * (punct_bitmap, the default), 1 = the card chooses (its choice goes to
+ * user space as a uevent, see mt7996_pp_work()). Read shows each 5/6 GHz
+ * band's mode, the advertised bitmap and the card's last choice.
+ */
+static ssize_t
+mt7996_punct_write(struct file *file, const char __user *ubuf, size_t count,
+		   loff_t *ppos)
+{
+	struct mt7996_dev *dev = file->private_data;
+	struct cfg80211_chan_def *chandef;
+	struct mt7996_phy *phy;
+	int val, ret;
+
+	phy = mt7996_band_val_parse(dev, ubuf, count, &val);
+	if (IS_ERR(phy))
+		return PTR_ERR(phy);
+	if (val != MT7996_PP_HOSTAPD && val != MT7996_PP_AUTO)
+		return -EINVAL;
+
+	chandef = &phy->mt76->main_chandef;
+	if (!chandef->chan || chandef->chan->band == NL80211_BAND_2GHZ)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&dev->mt76.mutex);
+	phy->pp_mode = val;
+	if (val == MT7996_PP_AUTO) {
+		ret = mt7996_mcu_pp_auto(phy);
+	} else {
+		phy->pp_auto_chan = NULL;
+		ret = mt7996_mcu_set_pp(phy, false, chandef->punctured);
+		if (!ret)
+			phy->pp_sent = chandef->punctured;
+	}
+	mutex_unlock(&dev->mt76.mutex);
+
+	return ret ? ret : count;
+}
+
+static ssize_t
+mt7996_punct_read(struct file *file, char __user *ubuf, size_t count,
+		  loff_t *ppos)
+{
+	struct mt7996_dev *dev = file->private_data;
+	unsigned long now = jiffies;
+	char buf[256];
+	int band, len = 0;
+
+	for (band = 0; band < __MT_MAX_BAND; band++) {
+		struct mt76_phy *mphy = dev->mt76.phys[band];
+		struct mt7996_phy *phy;
+
+		if (!mphy || !mphy->main_chandef.chan ||
+		    mphy->main_chandef.chan->band == NL80211_BAND_2GHZ)
+			continue;
+		phy = mphy->priv;
+		len += scnprintf(buf + len, sizeof(buf) - len,
+				 "%d %s advertised 0x%04x card 0x%04x (%u ms ago)\n",
+				 band, phy->pp_mode == MT7996_PP_AUTO ?
+				 "auto" : "hostapd",
+				 mphy->main_chandef.punctured, phy->pp_fw_bitmap,
+				 phy->pp_fw_ts ?
+				 jiffies_to_msecs(now - phy->pp_fw_ts) : 0);
+	}
+
+	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
+}
+
+static const struct file_operations fops_punct = {
+	.write = mt7996_punct_write,
+	.read = mt7996_punct_read,
+	.open = simple_open,
+	.llseek = default_llseek,
+};
+
 static const struct file_operations fops_sr_enhanced = {
 	.write = mt7996_sr_enhanced_write,
 	.open = simple_open,
@@ -1913,6 +1988,7 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
 	debugfs_create_file("mu", 0600, dir, dev, &fops_mu);
 	debugfs_create_file("amsdu_algo", 0200, dir, dev, &fops_amsdu_algo);
 	debugfs_create_file("amsdu_para", 0200, dir, dev, &fops_amsdu_para);
+	debugfs_create_file("punct", 0600, dir, dev, &fops_punct);
 	debugfs_create_file("tx_drop_stats", 0400, dir, dev, &mt7996_tx_drop_stats_fops);
 	debugfs_create_file("rx_drop_stats", 0400, dir, dev, &mt7996_rx_drop_stats_fops);
 	debugfs_create_file("count_packets", 0600, dir, dev, &fops_count_packets);

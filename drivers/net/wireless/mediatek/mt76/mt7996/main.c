@@ -840,6 +840,9 @@ int mt7996_set_channel(struct mt76_phy *mphy)
 				      ret);
 	}
 
+	if (!mphy->offchannel)
+		mt7996_pp_recheck(phy);
+
 	ret = mt7996_dfs_init_radar_detector(phy);
 	mt7996_mac_cca_stats_reset(phy);
 
@@ -1252,6 +1255,12 @@ mt7996_link_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			mt7996_get_rates_table(phy, info, true, false);
 
 		mt7996_link_beacon_update(hw, vif, info, link, phy);
+
+		/* a finished channel switch: the card's latest puncturing
+		 * choice may still differ from what is now advertised
+		 */
+		if (!info->csa_active)
+			mt7996_pp_recheck(phy);
 	}
 
 	if (changed & (BSS_CHANGED_UNSOL_BCAST_PROBE_RESP |
