@@ -614,6 +614,32 @@ out:
 	spin_unlock_bh(&ppe_lock);
 }
 
+/* Without these bits a NETSYS v3 PPE writes the entry's IB2 DSCP field,
+ * which no caller sets, into the DS byte of every packet it forwards for
+ * the entry, clearing DSCP and ECN. Forwarding must not change them.
+ */
+static void mtk_foe_entry_keep_dsfield(struct mtk_eth *eth,
+				       struct mtk_foe_entry *entry)
+{
+	u32 keep = MTK_FOE_UDF_KEEP_ECN | MTK_FOE_UDF_KEEP_DSCP;
+
+	if (!mtk_is_netsys_v3_or_greater(eth))
+		return;
+
+	switch (mtk_get_ib1_pkt_type(eth, entry->ib1)) {
+	case MTK_PPE_PKT_TYPE_IPV4_HNAPT:
+	case MTK_PPE_PKT_TYPE_IPV4_ROUTE:
+		entry->ipv4.udf_tsid |= keep;
+		break;
+	case MTK_PPE_PKT_TYPE_IPV6_ROUTE_3T:
+	case MTK_PPE_PKT_TYPE_IPV6_ROUTE_5T:
+		entry->ipv6.udf |= keep;
+		break;
+	default:
+		break;
+	}
+}
+
 static void
 __mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_foe_entry *entry,
 		       u16 hash)
@@ -622,6 +648,8 @@ __mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_foe_entry *entry,
 	u16 timestamp = mtk_eth_timestamp(eth);
 	struct mtk_foe_entry *hwe;
 	u32 val;
+
+	mtk_foe_entry_keep_dsfield(eth, entry);
 
 	if (mtk_is_netsys_v2_or_greater(eth)) {
 		entry->ib1 &= ~MTK_FOE_IB1_BIND_TIMESTAMP_V2;
@@ -1155,6 +1183,8 @@ void mtk_ppe_start(struct mtk_ppe *ppe)
 			 MTK_PPE_ENTRIES_SHIFT);
 	if (mtk_is_netsys_v2_or_greater(ppe->eth))
 		val |= MTK_PPE_TB_CFG_INFO_SEL;
+	if (mtk_is_netsys_v3_or_greater(ppe->eth))
+		val |= MTK_PPE_TB_CFG_KEEP_DSCP_ECN_EN;
 	if (!mtk_is_netsys_v3_or_greater(ppe->eth))
 		val |= MTK_PPE_TB_CFG_ENTRY_80B;
 	ppe_w32(ppe, MTK_PPE_TB_CFG, val);
