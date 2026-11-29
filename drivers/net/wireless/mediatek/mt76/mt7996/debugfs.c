@@ -374,6 +374,35 @@ static int mt7996_fw_debug_level_get(void *data, u64 *val)
 DEFINE_DEBUGFS_ATTRIBUTE(fops_fw_debug_level, mt7996_fw_debug_level_get,
 			 mt7996_fw_debug_level_set, "%lld\n");
 
+/* the firmware's airtime fairness on all bands: 1 on, 0 off */
+static int mt7996_atf_set(void *data, u64 val)
+{
+	struct mt7996_dev *dev = data;
+	int ret;
+
+	if (val > 1)
+		return -EINVAL;
+
+	mutex_lock(&dev->mt76.mutex);
+	ret = mt7996_mcu_set_atf(dev, val);
+	if (!ret)
+		dev->atf_enable = val;
+	mutex_unlock(&dev->mt76.mutex);
+
+	return ret;
+}
+
+static int mt7996_atf_get(void *data, u64 *val)
+{
+	struct mt7996_dev *dev = data;
+
+	*val = dev->atf_enable;
+
+	return 0;
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(fops_atf, mt7996_atf_get, mt7996_atf_set, "%lld\n");
+
 static int
 mt7996_fw_debug_wa_set(void *data, u64 val)
 {
@@ -1247,6 +1276,7 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
 	debugfs_create_file("fw_debug_level", 0600, dir, dev, &fops_fw_debug_level);
 	debugfs_create_file_unsafe("wa_query", 0200, dir, dev, &fops_wa_query);
 	debugfs_create_file("ac_queue_cap", 0200, dir, dev, &fops_ac_queue_cap);
+	debugfs_create_file("airtime_fairness", 0600, dir, dev, &fops_atf);
 	debugfs_create_file("tx_drop_stats", 0400, dir, dev, &mt7996_tx_drop_stats_fops);
 	debugfs_create_file("rx_drop_stats", 0400, dir, dev, &mt7996_rx_drop_stats_fops);
 	debugfs_create_file("count_packets", 0600, dir, dev, &fops_count_packets);
