@@ -403,6 +403,150 @@ static int mt7996_atf_get(void *data, u64 *val)
 
 DEFINE_DEBUGFS_ATTRIBUTE(fops_atf, mt7996_atf_get, mt7996_atf_set, "%lld\n");
 
+/* "<band> <value>" written to a per-band control; returns the band's phy */
+static struct mt7996_phy *
+mt7996_band_val_parse(struct mt7996_dev *dev, const char __user *ubuf,
+		      size_t count, int *val)
+{
+	struct mt76_phy *mphy;
+	unsigned int band;
+	char buf[32];
+
+	if (!count || count >= sizeof(buf))
+		return ERR_PTR(-EINVAL);
+	if (copy_from_user(buf, ubuf, count))
+		return ERR_PTR(-EFAULT);
+	buf[count] = '\0';
+
+	if (sscanf(buf, "%u %i", &band, val) != 2 || band >= __MT_MAX_BAND)
+		return ERR_PTR(-EINVAL);
+
+	mphy = dev->mt76.phys[band];
+	if (!mphy)
+		return ERR_PTR(-ENODEV);
+
+	return mphy->priv;
+}
+
+/* MediaTek's enhanced spatial reuse (hardware ESR), per band; plain SR
+ * stays with hostapd's he_spr_* settings. "<band> <0|1>".
+ */
+static ssize_t
+mt7996_sr_enhanced_write(struct file *file, const char __user *ubuf,
+			 size_t count, loff_t *ppos)
+{
+	struct mt7996_dev *dev = file->private_data;
+	struct mt7996_phy *phy;
+	int val, ret;
+
+	phy = mt7996_band_val_parse(dev, ubuf, count, &val);
+	if (IS_ERR(phy))
+		return PTR_ERR(phy);
+	if (val < 0 || val > 1)
+		return -EINVAL;
+
+	mutex_lock(&dev->mt76.mutex);
+	ret = mt7996_mcu_sr_cmd(phy, UNI_CMD_SR_HW_ESR_ENABLE, val, false);
+	if (!ret)
+		phy->sr.esr_req = val + 1;
+	mutex_unlock(&dev->mt76.mutex);
+
+	return ret ? ret : count;
+}
+
+static const struct file_operations fops_sr_enhanced = {
+	.write = mt7996_sr_enhanced_write,
+	.open = simple_open,
+	.llseek = default_llseek,
+};
+
+/* Write a band number to ask the firmware for its SR state and counters;
+ * read shows the last answers per band, with their age.
+ */
+static ssize_t
+mt7996_sr_stats_write(struct file *file, const char __user *ubuf,
+		      size_t count, loff_t *ppos)
+{
+	struct seq_file *s = file->private_data;
+	struct mt7996_dev *dev = s->private;
+	static const u16 tags[] = {
+		UNI_CMD_SR_ENABLE, UNI_CMD_SR_HW_ESR_ENABLE, UNI_CMD_SR_HW_IND,
+		UNI_CMD_SR_SW_SD,
+	};
+	struct mt76_phy *mphy;
+	unsigned int band;
+	int i, ret = 0;
+
+	ret = kstrtouint_from_user(ubuf, count, 0, &band);
+	if (ret)
+		return ret;
+	if (band >= __MT_MAX_BAND)
+		return -EINVAL;
+	mphy = dev->mt76.phys[band];
+	if (!mphy)
+		return -ENODEV;
+
+	mutex_lock(&dev->mt76.mutex);
+	for (i = 0; i < ARRAY_SIZE(tags) && !ret; i++)
+		ret = mt7996_mcu_sr_cmd(mphy->priv, tags[i], 0, true);
+	mutex_unlock(&dev->mt76.mutex);
+
+	return ret ? ret : count;
+}
+
+static int mt7996_sr_stats_show(struct seq_file *s, void *data)
+{
+	static const char * const rules[] = {
+		"no connected sta", "no congestion", "no interference", "sr on",
+	};
+	struct mt7996_dev *dev = s->private;
+	unsigned long now = jiffies;
+	int band;
+
+#define SR_AGE(_ts)	((_ts) ? jiffies_to_msecs(now - (_ts)) : 0)
+	for (band = 0; band < __MT_MAX_BAND; band++) {
+		struct mt76_phy *mphy = dev->mt76.phys[band];
+		struct mt7996_phy *phy;
+
+		if (!mphy)
+			continue;
+		phy = mphy->priv;
+		seq_printf(s, "band %d:\n", band);
+		seq_printf(s, " sr enable %u (%u ms ago), enhanced %u (%u ms ago, set %d)\n",
+			   phy->sr.enable, SR_AGE(phy->sr.ts_enable),
+			   phy->sr.esr_enable, SR_AGE(phy->sr.ts_esr),
+			   phy->sr.esr_req - 1);
+		seq_printf(s, " inter-bss ppdu %u, non-srg valid %u, sr tx mpdu %u acked %u (%u ms ago)\n",
+			   phy->sr.inter_bss_ppdu, phy->sr.non_srg_valid,
+			   phy->sr.sr_tx_mpdu, phy->sr.sr_tx_acked,
+			   SR_AGE(phy->sr.ts_ind));
+		seq_printf(s, " scene: rule %s, airtime total %u busy %u obss %u my tx %u my rx %u sr tx %u us, congestion %u.%u%%, interference %u.%u%% (%u ms ago)\n",
+			   phy->sr.sd.rule < ARRAY_SIZE(rules) ?
+			   rules[phy->sr.sd.rule] : "?",
+			   phy->sr.sd.total, phy->sr.sd.busy, phy->sr.sd.obss,
+			   phy->sr.sd.my_tx, phy->sr.sd.my_rx, phy->sr.sd.sr_tx,
+			   phy->sr.sd.total_ratio / 10, phy->sr.sd.total_ratio % 10,
+			   phy->sr.sd.obss_ratio / 10, phy->sr.sd.obss_ratio % 10,
+			   SR_AGE(phy->sr.ts_sd));
+	}
+#undef SR_AGE
+
+	return 0;
+}
+
+static int mt7996_sr_stats_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, mt7996_sr_stats_show, inode->i_private);
+}
+
+static const struct file_operations fops_sr_stats = {
+	.open = mt7996_sr_stats_open,
+	.read = seq_read,
+	.write = mt7996_sr_stats_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 static int
 mt7996_fw_debug_wa_set(void *data, u64 val)
 {
@@ -1516,6 +1660,8 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
 	debugfs_create_file_unsafe("wa_query", 0200, dir, dev, &fops_wa_query);
 	debugfs_create_file("ac_queue_cap", 0200, dir, dev, &fops_ac_queue_cap);
 	debugfs_create_file("airtime_fairness", 0600, dir, dev, &fops_atf);
+	debugfs_create_file("sr_enhanced", 0200, dir, dev, &fops_sr_enhanced);
+	debugfs_create_file("sr_stats", 0600, dir, dev, &fops_sr_stats);
 	debugfs_create_file("tx_drop_stats", 0400, dir, dev, &mt7996_tx_drop_stats_fops);
 	debugfs_create_file("rx_drop_stats", 0400, dir, dev, &mt7996_rx_drop_stats_fops);
 	debugfs_create_file("count_packets", 0600, dir, dev, &fops_count_packets);

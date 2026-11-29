@@ -435,6 +435,26 @@ struct mt7996_phy {
 	bool rdd_tx_paused;
 	bool offchan_bcn_stopped;
 	bool fw_offchannel;
+
+	/* the firmware's spatial reuse state, from MCU_UNI_EVENT_SR */
+	struct {
+		u32 enable;
+		u32 esr_enable;
+		u16 non_srg_valid;
+		u16 inter_bss_ppdu;
+		u32 sr_tx_mpdu;
+		u32 sr_tx_acked;
+		struct {
+			u32 sr_tx, obss, my_tx, my_rx, busy, total;
+			u32 total_ratio, obss_ratio;
+			u8 rule;
+		} sd;
+		unsigned long ts_enable, ts_esr, ts_ind, ts_sd;
+		/* enhanced SR set from debugfs (value + 1, 0 = untouched),
+		 * re-sent after a restart
+		 */
+		u8 esr_req;
+	} sr;
 };
 
 struct mt7996_dev {
@@ -869,6 +889,7 @@ int mt7996_mcu_fw_log_2_host(struct mt7996_dev *dev, u8 type, u8 ctrl);
 int mt7996_mcu_fw_dbg_ctrl(struct mt7996_dev *dev, u32 module, u8 level);
 int mt7996_mcu_fw_debug_set(struct mt7996_dev *dev, u8 type, bool load);
 int mt7996_mcu_set_atf(struct mt7996_dev *dev, bool enable);
+int mt7996_mcu_sr_cmd(struct mt7996_phy *phy, u16 tag, u32 val, bool query);
 int mt7996_mcu_trigger_assert(struct mt7996_dev *dev);
 void mt7996_mcu_rx_event(struct mt7996_dev *dev, struct sk_buff *skb);
 void mt7996_mcu_exit(struct mt7996_dev *dev);
