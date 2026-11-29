@@ -1105,6 +1105,210 @@ mt7996_mcu_rx_sr_event(struct mt7996_dev *dev, struct sk_buff *skb)
 	}
 }
 
+/* Preamble puncturing (UNI PP 0x38, PPMgmtUniCmdSetPpEnCtrl): with
+ * fw_auto off the card punctures the given bitmap (bit 0 = lowest 20 MHz,
+ * as cfg80211's chandef->punctured); with it on, the card picks the
+ * disabled subchannels itself and reports them (MCU_UNI_EVENT_PP).
+ * Unacknowledged, as MediaTek sends it.
+ */
+int mt7996_mcu_set_pp(struct mt7996_phy *phy, bool fw_auto, u16 bitmap)
+{
+	struct {
+		u8 __rsv1[4];
+
+		__le16 tag;
+		__le16 len;
+		u8 mgmt_mode;
+		u8 band_idx;
+		u8 force_bitmap_ctrl;
+		u8 auto_mode;
+		__le16 bitmap;
+		u8 csa_enable;
+		u8 __rsv2;
+	} __packed req = {
+		.tag = cpu_to_le16(UNI_CMD_PP_EN_CTRL),
+		.len = cpu_to_le16(sizeof(req) - 4),
+		.mgmt_mode = !fw_auto,
+		.band_idx = phy->mt76->band_idx,
+		.force_bitmap_ctrl = fw_auto ? 0 : 2,
+		.auto_mode = fw_auto,
+		.bitmap = cpu_to_le16(bitmap),
+	};
+
+	return mt76_mcu_send_msg(&phy->dev->mt76, MCU_WM_UNI_CMD(PP), &req,
+				 sizeof(req), false);
+}
+
+/* Auto mode: (re)start the card's choice for the band's current channel. */
+int mt7996_mcu_pp_auto(struct mt7996_phy *phy)
+{
+	struct cfg80211_chan_def *chandef = &phy->mt76->main_chandef;
+	int ret;
+
+	ret = mt7996_mcu_set_pp(phy, true, chandef->punctured);
+	if (!ret) {
+		phy->pp_auto_chan = chandef->chan;
+		phy->pp_auto_cf1 = chandef->center_freq1;
+		phy->pp_auto_width = chandef->width;
+	}
+
+	return ret;
+}
+
+/* Tell the card the band's puncturing after a channel set or a change of
+ * puncturing. In hostapd mode it is hostapd's bitmap (sent only once one
+ * has been used, so a band without puncturing is left as before). In auto
+ * mode the card chooses. WM answers every PP_EN whose bitmap differs from
+ * the one it holds with a DSCB report carrying the sent bitmap
+ * (PPMgmtUniCmdSetPpEnCtrl -> its bitmap update), so an auto command sent
+ * with hostapd's bitmap while the card holds its own choice comes back as
+ * a new "choice", and hostapd switches back: a loop. The auto command is
+ * therefore sent again only when the channel itself (primary, centre,
+ * width) is new, not when only the puncturing changed, which is hostapd
+ * following the card's report (whichever way mac80211 applies the switch).
+ */
+int mt7996_mcu_pp_update(struct mt7996_phy *phy)
+{
+	struct cfg80211_chan_def *chandef = &phy->mt76->main_chandef;
+	u16 bitmap = chandef->punctured;
+	int ret;
+
+	if (!chandef->chan || chandef->chan->band == NL80211_BAND_2GHZ)
+		return 0;
+
+	if (phy->pp_mode == MT7996_PP_AUTO) {
+		if (phy->pp_auto_chan == chandef->chan &&
+		    phy->pp_auto_cf1 == chandef->center_freq1 &&
+		    phy->pp_auto_width == chandef->width)
+			return 0;
+
+		return mt7996_mcu_pp_auto(phy);
+	}
+
+	if (!bitmap && !phy->pp_sent)
+		return 0;
+
+	ret = mt7996_mcu_set_pp(phy, false, bitmap);
+	if (!ret)
+		phy->pp_sent = bitmap;
+
+	return ret;
+}
+
+static void
+mt7996_mcu_rx_pp_event(struct mt7996_dev *dev, struct sk_buff *skb)
+{
+	struct mt7996_mcu_pp_dscb_event *e = (void *)skb->data;
+	struct mt7996_phy *phy;
+	struct mt76_phy *mphy;
+	u16 tag, bitmap;
+
+	if (skb->len < sizeof(*e))
+		return;
+
+	tag = le16_to_cpu(e->tag);
+	if (tag != UNI_EVENT_PP_DSCB_IE && tag != UNI_EVENT_PP_CSA_DSCB_IE)
+		return;
+	if (!mt7996_band_valid(dev, e->band_idx))
+		return;
+
+	mphy = dev->mt76.phys[e->band_idx];
+	if (!mphy)
+		return;
+
+	phy = mphy->priv;
+	bitmap = le16_to_cpu(e->punct_bitmap);
+	phy->pp_fw_ts = jiffies;
+	if (bitmap == phy->pp_fw_bitmap)
+		return;
+
+	WRITE_ONCE(phy->pp_fw_bitmap, bitmap);
+	if (phy->pp_mode != MT7996_PP_AUTO)
+		return;
+
+	set_bit(e->band_idx, &dev->pp_pending);
+	queue_work(system_wq, &dev->pp_work);
+}
+
+struct mt7996_pp_csa {
+	enum nl80211_band band;
+	bool active;
+};
+
+static void mt7996_pp_csa_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
+{
+	struct mt7996_pp_csa *c = data;
+	struct ieee80211_bss_conf *conf;
+	unsigned int link_id;
+
+	for_each_vif_active_link(vif, conf, link_id)
+		if (conf->csa_active && conf->chanreq.oper.chan &&
+		    conf->chanreq.oper.chan->band == c->band)
+			c->active = true;
+}
+
+/* A report that comes while a channel switch is counting down on the band
+ * is not acted on: hostapd refuses a second switch then. The latest report
+ * is kept and compared again when the switch has completed
+ * (mt7996_pp_recheck(), from the beacon update that ends it).
+ */
+static bool mt7996_pp_csa_active(struct mt7996_phy *phy)
+{
+	struct mt7996_pp_csa c = {
+		.band = phy->mt76->main_chandef.chan->band,
+	};
+
+	ieee80211_iterate_active_interfaces_atomic(phy->mt76->hw,
+						   IEEE80211_IFACE_ITER_NORMAL,
+						   mt7996_pp_csa_iter, &c);
+	return c.active;
+}
+
+/* After a channel switch on the band: report the card's choice if hostapd
+ * does not advertise it yet.
+ */
+void mt7996_pp_recheck(struct mt7996_phy *phy)
+{
+	struct mt7996_dev *dev = phy->dev;
+
+	if (phy->pp_mode != MT7996_PP_AUTO ||
+	    READ_ONCE(phy->pp_fw_bitmap) == phy->mt76->main_chandef.punctured)
+		return;
+
+	set_bit(phy->mt76->band_idx, &dev->pp_pending);
+	queue_work(system_wq, &dev->pp_work);
+}
+
+/* Hand the card's new puncturing choice to user space as a change uevent
+ * of the wiphy (MT7996_PP_BAND, MT7996_PP_BITMAP in decimal, as hostapd's
+ * chan_switch punct_bitmap= takes it); a udev rule asks hostapd for a
+ * channel switch to the same channel with it, which updates the beacon's
+ * EHT operation and so the stations.
+ */
+void mt7996_pp_work(struct work_struct *work)
+{
+	struct mt7996_dev *dev = container_of(work, struct mt7996_dev, pp_work);
+	int band;
+
+	for (band = 0; band < __MT_MAX_BAND; band++) {
+		char b[24], m[32], *envp[] = { b, m, NULL };
+		struct mt76_phy *mphy;
+
+		if (!test_and_clear_bit(band, &dev->pp_pending))
+			continue;
+
+		mphy = dev->mt76.phys[band];
+		if (!mphy || !mphy->main_chandef.chan ||
+		    mt7996_pp_csa_active(mphy->priv))
+			continue;
+
+		snprintf(b, sizeof(b), "MT7996_PP_BAND=%d", band);
+		snprintf(m, sizeof(m), "MT7996_PP_BITMAP=%u",
+			 READ_ONCE(((struct mt7996_phy *)mphy->priv)->pp_fw_bitmap));
+		kobject_uevent_env(&mphy->hw->wiphy->dev.kobj, KOBJ_CHANGE, envp);
+	}
+}
+
 /* Smart carrier sense (MediaTek's scs_enable): the firmware moves the
  * band's preamble detection threshold with the false-CCA rate it sees,
  * bounded by the weakest station's signal, which the host sends it about
@@ -1251,6 +1455,13 @@ void mt7996_mcu_rx_event(struct mt7996_dev *dev, struct sk_buff *skb)
 	 */
 	if (rxd->eid == MCU_UNI_EVENT_SR) {
 		mt7996_mcu_rx_sr_event(dev, skb);
+		dev_kfree_skb(skb);
+		return;
+	}
+
+	/* nothing waits for the card's puncturing reports either */
+	if (rxd->eid == MCU_UNI_EVENT_PP) {
+		mt7996_mcu_rx_pp_event(dev, skb);
 		dev_kfree_skb(skb);
 		return;
 	}
@@ -4952,34 +5163,8 @@ int mt7996_mcu_set_chan_info(struct mt7996_phy *phy, u16 tag)
 
 int mt7996_mcu_set_punct(struct mt7996_phy *phy)
 {
-	struct cfg80211_chan_def *chandef = &phy->mt76->chandef;
-	struct mt7996_dev *dev = phy->dev;
-	struct {
-		u8 __rsv[4];
-
-		__le16 tag;
-		__le16 len;
-		u8 mgmt_mode;
-		u8 band_idx;
-		u8 force_bitmap_ctrl;
-		u8 auto_mode;
-		__le16 bitmap;
-		u8 csa_enable;
-		u8 __rsv2;
-	} __packed req = {
-		.tag = cpu_to_le16(UNI_CMD_PP_EN_CTRL),
-		.len = cpu_to_le16(sizeof(req) - 4),
-		.mgmt_mode = 1,
-		.band_idx = phy->mt76->band_idx,
-		.force_bitmap_ctrl = 2,
-		.bitmap = cpu_to_le16(chandef->punctured),
-	};
-
-	if (chandef->chan->band == NL80211_BAND_2GHZ)
-		return 0;
-
-	return mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(PP),
-				 &req, sizeof(req), false);
+	/* the bitmap of hostapd, or the choice of the card in auto mode */
+	return mt7996_mcu_pp_update(phy);
 }
 
 static int

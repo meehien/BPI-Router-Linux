@@ -464,7 +464,20 @@ struct mt7996_phy {
 	 * 0 = mainline's choice
 	 */
 	u8 mu_req;
+
+	/* preamble puncturing: MT7996_PP_HOSTAPD (default) or _AUTO */
+	u8 pp_mode;
+	u16 pp_sent;
+	u16 pp_fw_bitmap;
+	unsigned long pp_fw_ts;
+	/* channel the auto command was last sent for */
+	struct ieee80211_channel *pp_auto_chan;
+	u32 pp_auto_cf1;
+	enum nl80211_chan_width pp_auto_width;
 };
+
+#define MT7996_PP_HOSTAPD		0
+#define MT7996_PP_AUTO			1
 
 #define MT7996_MU_OFDMA_DL		BIT(0)
 #define MT7996_MU_OFDMA_UL		BIT(1)
@@ -484,6 +497,10 @@ struct mt7996_dev {
 
 	/* firmware airtime fairness (VOW ATF), on by default with WED */
 	bool atf_enable;
+
+	/* bands whose firmware puncturing choice is still to be reported */
+	struct work_struct pp_work;
+	unsigned long pp_pending;
 
 	/* BA session shown by debugfs rro_session */
 	u16 rro_dbg_sid;
@@ -906,6 +923,11 @@ int mt7996_mcu_fw_debug_set(struct mt7996_dev *dev, u8 type, bool load);
 int mt7996_mcu_set_atf(struct mt7996_dev *dev, bool enable);
 int mt7996_mcu_sr_cmd(struct mt7996_phy *phy, u16 tag, u32 val, bool query);
 int mt7996_mcu_set_scs(struct mt7996_phy *phy, bool enable);
+int mt7996_mcu_set_pp(struct mt7996_phy *phy, bool fw_auto, u16 bitmap);
+int mt7996_mcu_pp_update(struct mt7996_phy *phy);
+int mt7996_mcu_pp_auto(struct mt7996_phy *phy);
+void mt7996_pp_recheck(struct mt7996_phy *phy);
+void mt7996_pp_work(struct work_struct *work);
 void mt7996_mcu_scs_update(struct mt7996_phy *phy);
 int mt7996_mcu_trigger_assert(struct mt7996_dev *dev);
 void mt7996_mcu_rx_event(struct mt7996_dev *dev, struct sk_buff *skb);
