@@ -1107,6 +1107,27 @@ enum {
 };
 
 enum {
+	UNI_EVENT_PP_DSCB_IE = 2,
+	UNI_EVENT_PP_CSA_DSCB_IE,
+};
+
+/* the firmware's choice of disabled subchannels (PPNotifyDscbUpdate) */
+struct mt7996_mcu_pp_dscb_event {
+	struct mt7996_mcu_rxd rxd;
+
+	u8 __rsv1[4];
+
+	__le16 tag;
+	__le16 len;
+	u8 band_idx;
+	u8 omac_idx;
+	u8 new_dscb;
+	u8 __rsv2;
+	__le16 punct_bitmap;
+	u8 __rsv3[2];
+} __packed;
+
+enum {
 	UNI_CMD_SCS_SEND_DATA,
 	UNI_CMD_SCS_ENABLE = 0x3,
 };
