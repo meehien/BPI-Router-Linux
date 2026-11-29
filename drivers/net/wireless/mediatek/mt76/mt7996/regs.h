@@ -850,6 +850,9 @@ enum offs_rev {
 #define MT_MCU_WM_EXCP_PC_LOG			MT_MCU_WM_EXCP(0x104)
 #define MT_MCU_WM_EXCP_LR_CTRL			MT_MCU_WM_EXCP(0x200)
 #define MT_MCU_WM_EXCP_LR_LOG			MT_MCU_WM_EXCP(0x204)
+#define MT_MCU_EXCP_CTRL_IDX			GENMASK(20, 16)
+/* the same block for WA on mt7996 */
+#define MT_MCU_WA_EXCP_BASE			0x890d0000
 
 /* CONN AFE CTL CON */
 #define MT_AFE_CTL_BASE				0x18043000
