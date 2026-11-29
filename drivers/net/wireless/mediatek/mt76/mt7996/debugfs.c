@@ -454,6 +454,60 @@ mt7996_sr_enhanced_write(struct file *file, const char __user *ubuf,
 	return ret ? ret : count;
 }
 
+/* smart carrier sense per band: "<band> <0|1>"; read shows the bands */
+static ssize_t
+mt7996_scs_write(struct file *file, const char __user *ubuf, size_t count,
+		 loff_t *ppos)
+{
+	struct mt7996_dev *dev = file->private_data;
+	struct mt7996_phy *phy;
+	int val, ret;
+
+	phy = mt7996_band_val_parse(dev, ubuf, count, &val);
+	if (IS_ERR(phy))
+		return PTR_ERR(phy);
+	if (val < 0 || val > 1)
+		return -EINVAL;
+
+	mutex_lock(&dev->mt76.mutex);
+	ret = mt7996_mcu_set_scs(phy, val);
+	if (!ret)
+		phy->scs_req = val + 1;
+	mutex_unlock(&dev->mt76.mutex);
+
+	return ret ? ret : count;
+}
+
+static ssize_t
+mt7996_scs_read(struct file *file, char __user *ubuf, size_t count,
+		loff_t *ppos)
+{
+	struct mt7996_dev *dev = file->private_data;
+	char buf[64];
+	int band, len = 0;
+
+	for (band = 0; band < __MT_MAX_BAND; band++) {
+		struct mt76_phy *mphy = dev->mt76.phys[band];
+		struct mt7996_phy *phy;
+
+		if (!mphy)
+			continue;
+		phy = mphy->priv;
+		len += scnprintf(buf + len, sizeof(buf) - len, "%d %s\n", band,
+				 phy->scs_req ? (phy->scs_req == 2 ? "on" : "off") :
+				 "untouched");
+	}
+
+	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
+}
+
+static const struct file_operations fops_scs = {
+	.write = mt7996_scs_write,
+	.read = mt7996_scs_read,
+	.open = simple_open,
+	.llseek = default_llseek,
+};
+
 static const struct file_operations fops_sr_enhanced = {
 	.write = mt7996_sr_enhanced_write,
 	.open = simple_open,
@@ -1662,6 +1716,7 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
 	debugfs_create_file("airtime_fairness", 0600, dir, dev, &fops_atf);
 	debugfs_create_file("sr_enhanced", 0200, dir, dev, &fops_sr_enhanced);
 	debugfs_create_file("sr_stats", 0600, dir, dev, &fops_sr_stats);
+	debugfs_create_file("scs", 0600, dir, dev, &fops_scs);
 	debugfs_create_file("tx_drop_stats", 0400, dir, dev, &mt7996_tx_drop_stats_fops);
 	debugfs_create_file("rx_drop_stats", 0400, dir, dev, &mt7996_rx_drop_stats_fops);
 	debugfs_create_file("count_packets", 0600, dir, dev, &fops_count_packets);

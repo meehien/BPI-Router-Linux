@@ -1105,6 +1105,74 @@ mt7996_mcu_rx_sr_event(struct mt7996_dev *dev, struct sk_buff *skb)
 	}
 }
 
+/* Smart carrier sense (MediaTek's scs_enable): the firmware moves the
+ * band's preamble detection threshold with the false-CCA rate it sees,
+ * bounded by the weakest station's signal, which the host sends it about
+ * once a second (mt7996_mcu_scs_update(), from mac_work).
+ */
+int mt7996_mcu_set_scs(struct mt7996_phy *phy, bool enable)
+{
+	struct {
+		u8 band_idx;
+		u8 __rsv[3];
+
+		__le16 tag;
+		__le16 len;
+
+		u8 enable;
+		u8 __rsv2[3];
+	} __packed req = {
+		.band_idx = phy->mt76->band_idx,
+		.tag = cpu_to_le16(UNI_CMD_SCS_ENABLE),
+		.len = cpu_to_le16(sizeof(req) - 4),
+		.enable = enable,
+	};
+
+	/* unacknowledged, as MediaTek sends it: an MCU timeout would restart
+	 * the firmware
+	 */
+	return mt76_mcu_send_msg(&phy->dev->mt76, MCU_WM_UNI_CMD(SCS), &req,
+				 sizeof(req), false);
+}
+
+void mt7996_mcu_scs_update(struct mt7996_phy *phy)
+{
+	struct mt7996_dev *dev = phy->dev;
+	struct {
+		u8 band_idx;
+		u8 __rsv[3];
+
+		__le16 tag;
+		__le16 len;
+
+		u8 __rsv2[6];
+		s8 min_rssi;
+		u8 __rsv3;
+	} __packed req = {
+		.band_idx = phy->mt76->band_idx,
+		.tag = cpu_to_le16(UNI_CMD_SCS_SEND_DATA),
+		.len = cpu_to_le16(sizeof(req) - 4),
+	};
+	int i, min_rssi = 0;
+
+	rcu_read_lock();
+	for (i = 0; i < mt7996_wtbl_size(dev); i++) {
+		struct mt76_wcid *wcid = rcu_dereference(dev->mt76.wcid[i]);
+		struct mt7996_sta_link *msta_link;
+
+		if (!wcid || !wcid->sta || wcid->phy_idx != phy->mt76->band_idx)
+			continue;
+
+		msta_link = container_of(wcid, struct mt7996_sta_link, wcid);
+		min_rssi = min(min_rssi, msta_link->ack_signal);
+	}
+	rcu_read_unlock();
+
+	req.min_rssi = clamp(min_rssi, -128, 0);
+	mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(SCS), &req, sizeof(req),
+			  false);
+}
+
 /* One spatial reuse command or query for the band (MediaTek's
  * mt7996_mcu_set_sr_enable()). A set is answered by the usual result; a
  * query (sent without waiting) by an MCU_UNI_EVENT_SR event, stored by
