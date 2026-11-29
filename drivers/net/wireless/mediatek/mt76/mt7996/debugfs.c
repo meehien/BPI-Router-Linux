@@ -568,6 +568,139 @@ static const struct file_operations fops_mu = {
 	.llseek = default_llseek,
 };
 
+/* The card's A-MSDU control (UNI MEC 0x3a), per station: "<wcid|all> ..."
+ * amsdu_algo "<wcid|all> <0|1>": the firmware's adaptive A-MSDU algorithm
+ * (tag 1); amsdu_para "<wcid|all> <en> <num> <len>": fixed A-MSDU on/off,
+ * MSDUs per A-MSDU and length (tag 2; the firmware turns the algorithm off
+ * for that station first). As MediaTek's amsdu_algo / amsdu_para; "all"
+ * is the firmware's wlan index 0xffff. A station that re-associates gets
+ * mainline's settings again.
+ */
+static int
+mt7996_mec_parse(struct mt7996_dev *dev, const char __user *ubuf,
+		 size_t count, u16 *wcid, unsigned int *v, int n)
+{
+	char buf[48], *p;
+	unsigned int idx;
+	int i;
+
+	if (!count || count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+
+	p = buf;
+	if (!strncmp(p, "all ", 4)) {
+		*wcid = 0xffff;
+		p += 4;
+	} else {
+		if (sscanf(p, "%u", &idx) != 1 || idx >= mt7996_wtbl_size(dev))
+			return -EINVAL;
+		*wcid = idx;
+		p = strchr(p, ' ');
+		if (!p)
+			return -EINVAL;
+	}
+
+	for (i = 0; i < n; i++) {
+		p = skip_spaces(p);
+		if (sscanf(p, "%u", &v[i]) != 1)
+			return -EINVAL;
+		p += strcspn(p, " \n");
+	}
+
+	return 0;
+}
+
+static ssize_t
+mt7996_amsdu_algo_write(struct file *file, const char __user *ubuf,
+			size_t count, loff_t *ppos)
+{
+	struct mt7996_dev *dev = file->private_data;
+	struct {
+		u8 __rsv[4];
+
+		__le16 tag;
+		__le16 len;
+
+		__le16 wlan_idx;
+		u8 algo_en;
+		u8 __rsv2;
+	} __packed req = {
+		.tag = cpu_to_le16(1),
+		.len = cpu_to_le16(sizeof(req) - 4),
+	};
+	unsigned int v;
+	u16 wcid;
+	int ret;
+
+	ret = mt7996_mec_parse(dev, ubuf, count, &wcid, &v, 1);
+	if (ret)
+		return ret;
+	if (v > 1)
+		return -EINVAL;
+
+	req.wlan_idx = cpu_to_le16(wcid);
+	req.algo_en = v;
+	ret = mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(MEC), &req,
+				sizeof(req), true);
+
+	return ret ? ret : count;
+}
+
+static ssize_t
+mt7996_amsdu_para_write(struct file *file, const char __user *ubuf,
+			size_t count, loff_t *ppos)
+{
+	struct mt7996_dev *dev = file->private_data;
+	struct {
+		u8 __rsv[4];
+
+		__le16 tag;
+		__le16 len;
+
+		__le16 wlan_idx;
+		u8 amsdu_en;
+		u8 num;
+		__le16 length;
+		u8 __rsv2[2];
+	} __packed req = {
+		.tag = cpu_to_le16(2),
+		.len = cpu_to_le16(sizeof(req) - 4),
+	};
+	unsigned int v[3];
+	u16 wcid;
+	int ret;
+
+	ret = mt7996_mec_parse(dev, ubuf, count, &wcid, v, 3);
+	if (ret)
+		return ret;
+	if (v[0] > 1 || v[1] > 0xff || v[2] > 0xffff)
+		return -EINVAL;
+
+	req.wlan_idx = cpu_to_le16(wcid);
+	req.amsdu_en = v[0];
+	req.num = v[1];
+	req.length = cpu_to_le16(v[2]);
+	ret = mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(MEC), &req,
+				sizeof(req), true);
+
+	return ret ? ret : count;
+}
+
+static const struct file_operations fops_amsdu_algo = {
+	.write = mt7996_amsdu_algo_write,
+	.open = simple_open,
+	.llseek = default_llseek,
+};
+
+static const struct file_operations fops_amsdu_para = {
+	.write = mt7996_amsdu_para_write,
+	.open = simple_open,
+	.llseek = default_llseek,
+};
+
 static const struct file_operations fops_sr_enhanced = {
 	.write = mt7996_sr_enhanced_write,
 	.open = simple_open,
@@ -1778,6 +1911,8 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
 	debugfs_create_file("sr_stats", 0600, dir, dev, &fops_sr_stats);
 	debugfs_create_file("scs", 0600, dir, dev, &fops_scs);
 	debugfs_create_file("mu", 0600, dir, dev, &fops_mu);
+	debugfs_create_file("amsdu_algo", 0200, dir, dev, &fops_amsdu_algo);
+	debugfs_create_file("amsdu_para", 0200, dir, dev, &fops_amsdu_para);
 	debugfs_create_file("tx_drop_stats", 0400, dir, dev, &mt7996_tx_drop_stats_fops);
 	debugfs_create_file("rx_drop_stats", 0400, dir, dev, &mt7996_rx_drop_stats_fops);
 	debugfs_create_file("count_packets", 0600, dir, dev, &fops_count_packets);
