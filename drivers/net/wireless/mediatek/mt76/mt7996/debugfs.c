@@ -1418,6 +1418,84 @@ static int mt7996_dma_rings_show(struct seq_file *s, void *data)
 }
 DEFINE_SHOW_ATTRIBUTE(mt7996_dma_rings);
 
+/* Where the WM or WA core is, without a crash: ten samples of its current
+ * PC, then its 32-entry PC and LR (branch) logs with the write index, as
+ * MediaTek's fw_wm_info / fw_wa_info. WM's recording pauses while the logs
+ * are read unless WM is in an exception, as for the coredump. WA's is read
+ * running: its exception count is not known here, and resuming the
+ * recording of a crashed core would overwrite its history.
+ */
+static void mt7996_fw_pc_show(struct seq_file *s, struct mt7996_dev *dev,
+			      u8 type)
+{
+	u32 ofs = type == MT7996_RAM_TYPE_WA ?
+		  MT_MCU_WA_EXCP_BASE - MT_MCU_WM_EXCP_BASE : 0;
+	u32 assert_cnt = 0, pc_ctrl, lr_ctrl, pc[32], lr[32];
+	bool pause = false;
+	int i;
+
+	mutex_lock(&dev->dump_mutex);
+
+	if (type == MT7996_RAM_TYPE_WM) {
+		assert_cnt = mt76_rr(dev, MT_FW_ASSERT_CNT);
+		pause = !assert_cnt;
+		seq_printf(s, "wm state %s (exception count %u)\n",
+			   assert_cnt ? "exception" : "normal", assert_cnt);
+	}
+
+	mt76_wr(dev, MT_CONN_DBG_CTL_OUT_SEL, type);
+	mt76_wr(dev, MT_CONN_DBG_CTL_PC_LOG_SEL, 0x3f);
+	seq_puts(s, "pc now:");
+	for (i = 0; i < 10; i++)
+		seq_printf(s, " %08x", mt76_rr(dev, MT_CONN_DBG_CTL_PC_LOG));
+	seq_puts(s, "\n");
+	/* back to WM, the coredump's selection */
+	mt76_wr(dev, MT_CONN_DBG_CTL_OUT_SEL, MT7996_RAM_TYPE_WM);
+
+	if (pause) {
+		mt76_clear(dev, MT_MCU_WM_EXCP_PC_CTRL + ofs, BIT(0));
+		mt76_clear(dev, MT_MCU_WM_EXCP_LR_CTRL + ofs, BIT(0));
+	}
+	pc_ctrl = mt76_rr(dev, MT_MCU_WM_EXCP_PC_CTRL + ofs);
+	lr_ctrl = mt76_rr(dev, MT_MCU_WM_EXCP_LR_CTRL + ofs);
+	for (i = 0; i < 32; i++) {
+		pc[i] = mt76_rr(dev, MT_MCU_WM_EXCP_PC_LOG + ofs + i * 4);
+		lr[i] = mt76_rr(dev, MT_MCU_WM_EXCP_LR_LOG + ofs + i * 4);
+	}
+	if (pause) {
+		mt76_set(dev, MT_MCU_WM_EXCP_PC_CTRL + ofs, BIT(0));
+		mt76_set(dev, MT_MCU_WM_EXCP_LR_CTRL + ofs, BIT(0));
+	}
+
+	mutex_unlock(&dev->dump_mutex);
+
+	seq_printf(s, "pc log ctrl %08x idx %lu:", pc_ctrl,
+		   FIELD_GET(MT_MCU_EXCP_CTRL_IDX, pc_ctrl));
+	for (i = 0; i < 32; i++)
+		seq_printf(s, "%s%08x", i % 8 ? " " : "\n ", pc[i]);
+	seq_printf(s, "\nlr log ctrl %08x idx %lu:", lr_ctrl,
+		   FIELD_GET(MT_MCU_EXCP_CTRL_IDX, lr_ctrl));
+	for (i = 0; i < 32; i++)
+		seq_printf(s, "%s%08x", i % 8 ? " " : "\n ", lr[i]);
+	seq_puts(s, "\n");
+}
+
+static int mt7996_fw_pc_wm_show(struct seq_file *s, void *data)
+{
+	mt7996_fw_pc_show(s, s->private, MT7996_RAM_TYPE_WM);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mt7996_fw_pc_wm);
+
+static int mt7996_fw_pc_wa_show(struct seq_file *s, void *data)
+{
+	mt7996_fw_pc_show(s, s->private, MT7996_RAM_TYPE_WA);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mt7996_fw_pc_wa);
+
 int mt7996_init_debugfs(struct mt7996_dev *dev)
 {
 	struct dentry *dir;
@@ -1442,6 +1520,10 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
 	debugfs_create_file("rx_drop_stats", 0400, dir, dev, &mt7996_rx_drop_stats_fops);
 	debugfs_create_file("count_packets", 0600, dir, dev, &fops_count_packets);
 	debugfs_create_file("dma_rings", 0400, dir, dev, &mt7996_dma_rings_fops);
+	debugfs_create_file("fw_pc_wm", 0400, dir, dev, &mt7996_fw_pc_wm_fops);
+	if (is_mt7996(&dev->mt76) && mt7996_has_wa(dev))
+		debugfs_create_file("fw_pc_wa", 0400, dir, dev,
+				    &mt7996_fw_pc_wa_fops);
 	if (mt7996_has_hwrro(dev)) {
 		debugfs_create_file("rro_stats", 0400, dir, dev,
 				    &mt7996_rro_stats_fops);
