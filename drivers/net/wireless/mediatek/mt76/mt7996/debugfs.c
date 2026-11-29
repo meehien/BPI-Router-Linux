@@ -909,6 +909,92 @@ mt7996_rf_regval_set(void *data, u64 val)
 DEFINE_DEBUGFS_ATTRIBUTE(fops_rf_regval, mt7996_rf_regval_get,
 			 mt7996_rf_regval_set, "0x%08llx\n");
 
+/* WA_PARAM QUERY statistics that WA prints to its log (firmware build
+ * 20260721): 0x16 tx MSDU drop reasons (RED, AC tail drop, admission
+ * control, SDO, ...), 0x20 BSS table, 0x21 rule-driver and tx block state,
+ * 0x22 WFDMA ring and rule-driver counters, 0x23 packet-trace config, 0x25
+ * tx block cache. Enable fw_debug_wa first and read the "WA:" lines in the
+ * kernel log.
+ */
+static int
+mt7996_wa_query_set(void *data, u64 val)
+{
+	struct mt7996_dev *dev = data;
+
+	switch (val) {
+	case 0x16:
+	case 0x20:
+	case 0x21:
+	case 0x22:
+	case 0x23:
+	case 0x25:
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	if (!mt7996_has_wa(dev))
+		return -EOPNOTSUPP;
+
+	return mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(QUERY), val, 0, 0);
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(fops_wa_query, NULL, mt7996_wa_query_set, "%lld\n");
+
+/* WA packet trace in its tx path (hif_Txd, every data frame, offloaded ones
+ * included): write "<rules> <ethertype> <wcid>" to log each matching frame
+ * as "ether_type = .., token_id = .., rule_match = .." in WA's log, or "off".
+ * rules: bit 0 the given ethertype, bit 1 ARP, bit 2 EAPOL, bit 3 also look
+ * behind a VLAN tag; wcid 0xffff = every station.
+ */
+static ssize_t
+mt7996_wa_trace_write(struct file *file, const char __user *ubuf,
+		      size_t count, loff_t *ppos)
+{
+#define WA_TRACE_MODE		0x28
+#define WA_TRACE_RULE		0x2a
+#define WA_TRACE_WCID		0x2b
+	struct mt7996_dev *dev = file->private_data;
+	unsigned int rules, ethertype, wcid;
+	char buf[48];
+	int ret;
+
+	if (!mt7996_has_wa(dev))
+		return -EOPNOTSUPP;
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+
+	if (sysfs_streq(buf, "off")) {
+		ret = mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
+					WA_TRACE_MODE, 0, 0);
+		return ret ? ret : count;
+	}
+
+	if (sscanf(buf, "%i %i %i", &rules, &ethertype, &wcid) != 3 ||
+	    ethertype > 0xffff || wcid > 0xffff)
+		return -EINVAL;
+
+	ret = mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET), WA_TRACE_RULE,
+				rules, ethertype);
+	if (!ret)
+		ret = mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
+					WA_TRACE_WCID, wcid, 0);
+	if (!ret)
+		ret = mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
+					WA_TRACE_MODE, 2, 0);
+
+	return ret ? ret : count;
+}
+
+static const struct file_operations fops_wa_trace = {
+	.write = mt7996_wa_trace_write,
+	.open = simple_open,
+	.llseek = default_llseek,
+};
+
 int mt7996_init_debugfs(struct mt7996_dev *dev)
 {
 	struct dentry *dir;
@@ -924,6 +1010,8 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
 			    &mt7996_sys_recovery_ops);
 	debugfs_create_file("fw_debug_wm", 0600, dir, dev, &fops_fw_debug_wm);
 	debugfs_create_file("fw_debug_wa", 0600, dir, dev, &fops_fw_debug_wa);
+	debugfs_create_file_unsafe("wa_query", 0200, dir, dev, &fops_wa_query);
+	debugfs_create_file("wa_trace", 0200, dir, dev, &fops_wa_trace);
 	debugfs_create_file("fw_debug_bin", 0600, dir, dev, &fops_fw_debug_bin);
 	/* TODO: wm fw cpu utilization */
 	debugfs_create_file("fw_util_wa", 0400, dir, dev,
