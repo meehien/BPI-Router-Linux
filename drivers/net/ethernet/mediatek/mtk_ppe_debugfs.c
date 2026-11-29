@@ -158,10 +158,18 @@ mtk_ppe_debugfs_foe_show(struct seq_file *m, void *private, bool bind)
 
 		seq_printf(m, " eth=%pM->%pM etype=%04x"
 			      " vlan=%d,%d ib1=%08x ib2=%08x"
-			      " packets=%llu bytes=%llu\n",
+			      " packets=%llu bytes=%llu",
 			   h_source, h_dest, ntohs(l2->etype),
 			   l2->vlan1, l2->vlan2, entry->ib1, ib2,
 			   acct ? acct->packets : 0, acct ? acct->bytes : 0);
+
+		if (mtk_is_netsys_v3_or_greater(ppe->eth) &&
+		    (ib2 & MTK_FOE_IB2_WDMA_WINFO_V2))
+			seq_printf(m, " wdma wcid=%lu bss=%lu tid=%lu",
+				   FIELD_GET(MTK_FOE_WINFO_WCID_V3, l2->w3info),
+				   FIELD_GET(MTK_FOE_WINFO_BSS_V3, l2->w3info),
+				   FIELD_GET(MTK_FOE_WINFO_AMSDU_TID, l2->amsdu));
+		seq_putc(m, '\n');
 	}
 
 	return 0;

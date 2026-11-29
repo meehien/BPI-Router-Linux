@@ -12,6 +12,7 @@
 #include <net/dst_metadata.h>
 #include <net/dsa.h>
 #include <net/ipv6.h>
+#include <net/dsfield.h>
 
 #include "mtk_eth_soc.h"
 #include "mtk_ppe.h"
@@ -694,9 +695,117 @@ int mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
 	return 0;
 }
 
+/* Wi-Fi TID (802.1d priority) for a DSCP value: the default of
+ * cfg80211_classify8021d() (RFC 8325), which mac80211 uses for the same
+ * packets when they take the CPU path and the BSS has no QoS map.
+ */
+static u8 mtk_ppe_dscp_to_tid(u8 dscp)
+{
+	switch (dscp) {
+	case 10: case 12: case 14:	/* AF11-AF13 */
+	case 16:			/* CS2 */
+		return 0;
+	case 18: case 20: case 22:	/* AF21-AF23 */
+		return 3;
+	case 24:			/* CS3 */
+	case 26: case 28: case 30:	/* AF31-AF33 */
+		return 4;
+	case 44:			/* VA */
+	case 46:			/* EF */
+		return 6;
+	case 48:			/* CS6 */
+		return 7;
+	default:
+		return dscp >> 3;
+	}
+}
+
+/* TID from the DSCP of the packet that binds an entry, or -1. Works for
+ * both callers of mtk_ppe_check_skb(): the ethernet rx path (skb->data at
+ * the network header, DSA/VLAN tags in front of it) and the WED rx path
+ * (skb->data at the MAC header).
+ */
+static int mtk_ppe_skb_tid(struct sk_buff *skb)
+{
+	int off = skb_mac_offset(skb) + 2 * ETH_ALEN;
+	__be16 _proto, *proto;
+	int i;
+
+#if IS_ENABLED(CONFIG_NET_DSA)
+	if (skb->protocol == htons(ETH_P_XDSA)) {
+		if (!netdev_uses_dsa(skb->dev))
+			return -1;
+
+		switch (skb->dev->dsa_ptr->tag_ops->proto) {
+		case DSA_TAG_PROTO_MTK:
+			if (!skb_metadata_dst(skb))
+				off += 4;
+			break;
+		case DSA_TAG_PROTO_MXL862_8021Q:
+			off += 4;
+			break;
+		default:
+			return -1;
+		}
+	}
+#endif
+
+	for (i = 0; i < 3; i++) {
+		proto = skb_header_pointer(skb, off, sizeof(_proto), &_proto);
+		if (!proto)
+			return -1;
+		if (*proto != htons(ETH_P_8021Q) && *proto != htons(ETH_P_8021AD))
+			break;
+		off += VLAN_HLEN;
+	}
+	off += sizeof(*proto);
+
+	switch (*proto) {
+	case htons(ETH_P_IP): {
+		struct iphdr _iph;
+		const struct iphdr *iph;
+
+		iph = skb_header_pointer(skb, off, sizeof(*iph), &_iph);
+		if (!iph || iph->version != 4)
+			return -1;
+		return mtk_ppe_dscp_to_tid(ipv4_get_dsfield(iph) >> 2);
+	}
+	case htons(ETH_P_IPV6): {
+		struct ipv6hdr _ip6h;
+		const struct ipv6hdr *ip6h;
+
+		ip6h = skb_header_pointer(skb, off, sizeof(*ip6h), &_ip6h);
+		if (!ip6h || ip6h->version != 6)
+			return -1;
+		return mtk_ppe_dscp_to_tid(ipv6_get_dsfield(ip6h) >> 2);
+	}
+	default:
+		return -1;
+	}
+}
+
+/* For an entry towards Wi-Fi (WDMA), carry the TID to WED, which puts it in
+ * the TXD; without it every offloaded packet goes out as TID 0.
+ */
+static void mtk_foe_entry_set_wdma_tid(struct mtk_eth *eth,
+				       struct mtk_foe_entry *entry, int tid)
+{
+	struct mtk_foe_mac_info *l2;
+
+	if (tid < 0 || eth->soc->version < 3)
+		return;
+
+	if (!(*mtk_foe_entry_ib2(eth, entry) & MTK_FOE_IB2_WDMA_WINFO_V2))
+		return;
+
+	l2 = mtk_foe_entry_l2(eth, entry);
+	l2->amsdu &= ~MTK_FOE_WINFO_AMSDU_TID;
+	l2->amsdu |= FIELD_PREP(MTK_FOE_WINFO_AMSDU_TID, tid);
+}
+
 static void
 mtk_foe_entry_commit_subflow(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
-			     u16 hash)
+			     u16 hash, int tid)
 {
 	const struct mtk_soc_data *soc = ppe->eth->soc;
 	struct mtk_flow_entry *flow_info;
@@ -731,6 +840,7 @@ mtk_foe_entry_commit_subflow(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
 		l2->etype = ETH_P_IPV6;
 
 	*mtk_foe_entry_ib2(ppe->eth, &foe) = entry->data.bridge.ib2;
+	mtk_foe_entry_set_wdma_tid(ppe->eth, &foe, tid);
 
 	__mtk_foe_entry_commit(ppe, &foe, hash);
 }
@@ -745,7 +855,10 @@ void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash)
 	struct hlist_node *n;
 	struct ethhdr *eh;
 	bool found = false;
+	int tid;
 	u8 *tag;
+
+	tid = mtk_ppe_skb_tid(skb);
 
 	spin_lock_bh(&ppe_lock);
 
@@ -770,6 +883,7 @@ void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash)
 		}
 
 		entry->hash = hash;
+		mtk_foe_entry_set_wdma_tid(ppe->eth, &entry->data, tid);
 		__mtk_foe_entry_commit(ppe, &entry->data, hash);
 		found = true;
 	}
@@ -820,7 +934,7 @@ void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash)
 	if (!entry)
 		goto out;
 
-	mtk_foe_entry_commit_subflow(ppe, entry, hash);
+	mtk_foe_entry_commit_subflow(ppe, entry, hash, tid);
 
 out:
 	spin_unlock_bh(&ppe_lock);
