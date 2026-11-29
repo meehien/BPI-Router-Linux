@@ -941,6 +941,71 @@ mt7996_wa_query_set(void *data, u64 val)
 
 DEFINE_DEBUGFS_ATTRIBUTE(fops_wa_query, NULL, mt7996_wa_query_set, "%lld\n");
 
+/* Per-band, per-AC cap on the card's tx queue, in PLE pages (WA EXT
+ * PKT_BUDGET_CTRL, "AC tail drop"; MediaTek's mt76 sends the same command
+ * for WMM packet budget control). Write "<band> <vo> <vi> <be> <bk>"; 0 for
+ * an AC means no cap (the firmware then uses its whole buffer, 7586 pages).
+ * Frames above the cap are dropped by WA ("Due to ac tail drop").
+ */
+static ssize_t
+mt7996_ac_queue_cap_write(struct file *file, const char __user *ubuf,
+			  size_t count, loff_t *ppos)
+{
+	struct mt7996_dev *dev = file->private_data;
+	struct {
+		u8 bss_idx;
+		u8 queue_num;
+		__le16 wlan_idx;
+		u8 band_idx;
+		u8 __rsv[3];
+		struct {
+			__le16 low;
+			__le16 up;
+		} __packed bound[5];
+	} __packed req = {
+		.bss_idx = 0xff,
+		.queue_num = 5,
+		.wlan_idx = cpu_to_le16(0xffff),
+	};
+	unsigned int band, cap[IEEE80211_NUM_ACS];
+	char buf[64];
+	int i, ret;
+
+	if (!mt7996_has_wa(dev))
+		return -EOPNOTSUPP;
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+
+	if (sscanf(buf, "%u %u %u %u %u", &band, &cap[IEEE80211_AC_VO],
+		   &cap[IEEE80211_AC_VI], &cap[IEEE80211_AC_BE],
+		   &cap[IEEE80211_AC_BK]) != 5 || band > MT_BAND2)
+		return -EINVAL;
+
+	req.band_idx = band;
+	for (i = 0; i < ARRAY_SIZE(req.bound); i++)
+		req.bound[i].up = cpu_to_le16(0xffff);
+	for (i = 0; i < IEEE80211_NUM_ACS; i++) {
+		if (cap[i] > 0xfffe)
+			return -EINVAL;
+		if (cap[i])
+			req.bound[mt76_connac_lmac_mapping(i)].up = cpu_to_le16(cap[i]);
+	}
+
+	ret = mt76_mcu_send_msg(&dev->mt76, MCU_WA_EXT_CMD(PKT_BUDGET_CTRL),
+				&req, sizeof(req), true);
+
+	return ret ? ret : count;
+}
+
+static const struct file_operations fops_ac_queue_cap = {
+	.write = mt7996_ac_queue_cap_write,
+	.open = simple_open,
+	.llseek = default_llseek,
+};
+
 /* WA packet trace in its tx path (hif_Txd, every data frame, offloaded ones
  * included): write "<rules> <ethertype> <wcid>" to log each matching frame
  * as "ether_type = .., token_id = .., rule_match = .." in WA's log, or "off".
@@ -1011,6 +1076,7 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
 	debugfs_create_file("fw_debug_wm", 0600, dir, dev, &fops_fw_debug_wm);
 	debugfs_create_file("fw_debug_wa", 0600, dir, dev, &fops_fw_debug_wa);
 	debugfs_create_file_unsafe("wa_query", 0200, dir, dev, &fops_wa_query);
+	debugfs_create_file("ac_queue_cap", 0200, dir, dev, &fops_ac_queue_cap);
 	debugfs_create_file("wa_trace", 0200, dir, dev, &fops_wa_trace);
 	debugfs_create_file("fw_debug_bin", 0600, dir, dev, &fops_fw_debug_bin);
 	/* TODO: wm fw cpu utilization */
