@@ -1679,6 +1679,8 @@ static void sta_ps_start(struct sta_info *sta)
 	set_sta_flag(sta, WLAN_STA_PS_STA);
 	if (!ieee80211_hw_check(&local->hw, AP_LINK_PS))
 		drv_sta_notify(local, sdata, STA_NOTIFY_SLEEP, &sta->sta);
+	else
+		ieee80211_sta_aql_park(sta, true);
 	ps_dbg(sdata, "STA %pM aid %d enters power save mode\n",
 	       sta->sta.addr, sta->sta.aid);
 
@@ -1703,6 +1705,9 @@ static void sta_ps_end(struct sta_info *sta)
 {
 	ps_dbg(sta->sdata, "STA %pM aid %d exits power save mode\n",
 	       sta->sta.addr, sta->sta.aid);
+
+	if (ieee80211_hw_check(&sta->local->hw, AP_LINK_PS))
+		ieee80211_sta_aql_park(sta, false);
 
 	if (test_sta_flag(sta, WLAN_STA_PS_DRIVER)) {
 		/*
