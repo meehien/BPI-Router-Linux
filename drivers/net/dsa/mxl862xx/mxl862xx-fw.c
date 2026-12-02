@@ -74,6 +74,8 @@
  *     - a STAT write is a command only once the loader has left the loop;
  *     - the loader leaves the count in STAT while it programs the chunk, so
  *       a lingering count does not distinguish "busy" from "verdict";
+ *     - STAT is a 16-bit register, so a slice holds at most 65535 bytes,
+ *       which is what bounds MXL862XX_FW_BANK_SLICE;
  *     - interrupted-download recovery feeds 1 byte at a time (see below).
  *
  * Interrupted-flash recovery (mxl862xx_rescue_drain):
@@ -85,10 +87,10 @@
  *   lingering STAT=1 cannot be told from a chunk still being programmed.
  *
  * Register-read challenge (non-destructive liveness proof):
- *   DATA := 0x7c23 (marker); STAT := 0xe2c0|idx
+ *   DATA := 0x7c23 (key); STAT := 0xe2c0|idx
  *     -> loader returns a runtime word in DATA and re-arms STAT=0xc55c.
- *   The reply source is loader BSS, not a chip id; used only to prove a live
- *   mailbox in mxl862xx_rescue_mode_detect().
+ *   Only the re-arm counts, to prove a live mailbox in
+ *   mxl862xx_rescue_mode_detect(); the word is loader BSS, not a chip id.
  *
  * The other STAT ready magic, 0xc33c, marks the loader's flashless
  * chip-to-chip download mode (MxL86281S 16-port tier); this driver does not
@@ -98,8 +100,9 @@
  * wedged loader is drained back to READY by a background self-heal
  * (rescue_heal_work), so the long recovery never holds the devlink lock.
  * devlink dev info exposes the fw version (the "flashable" signal) only once at
- * READY; flash_update returns -EBUSY until then, and reprobes to WSP firmware
- * on success.
+ * READY; flash_update returns -EBUSY until then, -EIO for good once the
+ * loader cannot accept a download (a failed recovery, or a handshake no
+ * session can finish), and reprobes to WSP firmware on success.
  *
  * Notes:
  *   - Chip id/revision (0xc0d28884/88) are NOT reachable on this channel; they
@@ -143,7 +146,7 @@
 #define MXL862XX_SB_PDI_START		0xf48f
 #define MXL862XX_SB_PDI_END		0x3cc3
 #define MXL862XX_SB_PDI_RDREG		0xe2c0	/* register-read cmd (| index) */
-#define MXL862XX_SB_PDI_RDREG_MARK	0x7c23	/* marker placed in DATA for RDREG */
+#define MXL862XX_SB_PDI_RDREG_MARK	0x7c23	/* key the loader expects in DATA */
 
 /* Behavioural presence probe: two distinct 16-bit latches on ADDR/DATA. */
 #define MXL862XX_SB_PDI_PROBE_A		0x5a5a
@@ -156,7 +159,7 @@
 /* Firmware transfer geometry */
 #define MXL862XX_FW_HDR_SIZE		20
 #define MXL862XX_FW_BANK_HALF		16384	/* words per half-bank */
-#define MXL862XX_FW_BANK_SLICE		32760	/* words per full slice */
+#define MXL862XX_FW_BANK_SLICE		32760	/* words per full slice, 65520 B */
 #define MXL862XX_FW_SB1_ADDR		0x7800	/* SB1 word address */
 
 /* Timeouts (generous upper bounds) */
@@ -164,15 +167,17 @@
 #define MXL862XX_FW_ACK_TIMEOUT_MS	5000
 #define MXL862XX_FW_ERASE_TIMEOUT_MS	300000
 #define MXL862XX_FW_WRITE_TIMEOUT_MS	60000
-#define MXL862XX_FW_REBOOT_DELAY_MS	5000
-#define MXL862XX_FW_REPROBE_DELAY_MS	500
-/* One loader mailbox step: program a 1-byte chunk or service a command */
-#define MXL862XX_SB_PDI_STEP_MS		2000
 /* Covers the loader's END wait, verification and the reset into READY */
 #define MXL862XX_SB_PDI_VERIFY_MS	15000
+/* One loader mailbox step: program a 1-byte chunk or service a command */
+#define MXL862XX_SB_PDI_STEP_MS		2000
 /* STAT poll intervals: a mailbox step is quick, an erase is not */
 #define MXL862XX_SB_PDI_POLL_US		50
 #define MXL862XX_SB_PDI_SLOW_POLL_US	10000
+
+/* Delays spent in full: the reboot into the new image, and the re-probe */
+#define MXL862XX_FW_REBOOT_DELAY_MS	5000
+#define MXL862XX_FW_REPROBE_DELAY_MS	500
 
 static int mxl862xx_sb_pdi_reset(struct mxl862xx_priv *priv)
 {
@@ -273,9 +278,8 @@ static void mxl862xx_flash_notify(struct devlink *dl, const char *status,
  * step > 1 can subtract past zero, underflow the 32-bit counter and wedge the
  * loader for ~2^32 more bytes (a state only a power cycle clears). Stepping by
  * 1 walks the counter through every value and is guaranteed to land on zero
- * whatever its (possibly odd) start. A 1-byte chunk is a path the loader
- * already handles: the normal transfer ends with a single trailing byte for
- * odd-sized images (see Step 6).
+ * whatever its (possibly odd) start; the loader counts bytes, not words, and
+ * single-byte chunks are what the drain was tested with.
  */
 #define MXL862XX_DRAIN_CHUNK_BYTES	1
 
@@ -319,12 +323,14 @@ static int mxl862xx_sb_pdi_poll_drain(struct mxl862xx_priv *priv,
 /* The loader is not asking for a chunk: it may still be programming the last
  * one, or the counter has reached zero and it is verifying the image and
  * resetting into READY. Before the first chunk it may also still be erasing
- * for the session that died, which no verify window covers. Wait that out --
+ * for the session that died, which no verify window covers. Wait that out:
  * STAT cannot tell the cases apart, and guessing would mean writing END into a
- * live receive loop.
+ * live receive loop. The drained image never boots, since its zero fill fails
+ * the loader's CRC gate, so a count outliving the window is a loader that has
+ * stopped servicing the mailbox.
  *
- * Return: 0 once the loader has left the loop, -EAGAIN if it asks for another
- * chunk after all, -EIO for a loader still holding the count when the window
+ * Return: 0 once the loader is back at READY, -EAGAIN if it asks for another
+ * chunk after all, -EIO for a loader still holding a count when the window
  * expires, -ECANCELED on teardown, or an SMDIO bus error.
  */
 static int mxl862xx_rescue_drain_finish(struct mxl862xx_priv *priv, u32 chunk)
@@ -343,26 +349,17 @@ static int mxl862xx_rescue_drain_finish(struct mxl862xx_priv *priv, u32 chunk)
 		return stat;
 	if (stat == MXL862XX_SB_PDI_READY)
 		return 0;
-	if (stat == MXL862XX_SB_PDI_VERIFY_BAD) {
+	if (!stat)
+		return -EAGAIN;
+
+	if (chunk)
 		dev_err(dev,
 			"flash: loader stuck after %u chunks, power cycle it\n",
 			chunk);
-		return -EIO;
-	}
-	if (stat) {
-		if (!chunk) {
-			dev_err(dev,
-				"flash: loader still busy after the erase window\n");
-			return -EIO;
-		}
-		/* A firmware is answering, not the loader: an image survived
-		 * in flash and booted.
-		 */
-		dev_info(dev, "flash: firmware booted while draining\n");
-		return 0;
-	}
+	else
+		dev_err(dev, "flash: loader still busy after the erase window\n");
 
-	return -EAGAIN;
+	return -EIO;
 }
 
 /* Walk the loader's receive counter to zero (see the header): the image size
@@ -373,8 +370,8 @@ static int mxl862xx_rescue_drain_finish(struct mxl862xx_priv *priv, u32 chunk)
  */
 static int mxl862xx_rescue_drain(struct mxl862xx_priv *priv)
 {
-	/* Bound: twice the loader's 16 MiB image cap, one byte per chunk. */
-	u32 max_chunks = 2u * (16u << 20) / MXL862XX_DRAIN_CHUNK_BYTES;
+	/* Bound: 32 MiB in single-byte chunks, many times the largest image. */
+	u32 max_chunks = (32u << 20) / MXL862XX_DRAIN_CHUNK_BYTES;
 	struct device *dev = &priv->mdiodev->dev;
 	u32 chunk = 0;
 	int ret, stat;
@@ -451,18 +448,58 @@ void mxl862xx_rescue_heal_work_fn(struct work_struct *work)
 	}
 
 	/* The interrupted transfer is finalised; reprobe so the probe-time
-	 * detection brings the driver up -- flashable in rescue mode if the
-	 * loader is at READY, or normally if a valid image booted. The core
-	 * skips the re-probe on its own if the device is unbound first; the
-	 * flag test only avoids scheduling one certain to be skipped. A
-	 * failed hand-off leaves nothing to reclassify the switch, so mark
-	 * recovery failed rather than promise a retry that cannot succeed.
+	 * detection brings the driver up flashable, with the loader at READY.
+	 * The core drops the re-probe on its own if the device is unbound
+	 * first; the flag test only avoids scheduling one certain to be
+	 * dropped. A failed hand-off leaves nothing to reclassify the switch,
+	 * so recovery is marked failed rather than promising a retry that
+	 * cannot succeed.
 	 */
 	if (test_bit(MXL862XX_FLAG_WORK_STOPPED, &priv->flags))
 		return;
 
-	if (device_schedule_reprobe(dev, MXL862XX_FW_REPROBE_DELAY_MS))
+	/* -EINVAL is a device being deleted, whose teardown ends this work. */
+	ret = device_schedule_reprobe(dev, MXL862XX_FW_REPROBE_DELAY_MS);
+	if (ret && ret != -EINVAL) {
+		dev_err(dev,
+			"flash: re-probe could not be scheduled (%pe); unbind and rebind to reinitialise\n",
+			ERR_PTR(ret));
 		WRITE_ONCE(priv->rescue_failed, true);
+	}
+}
+
+/* Prove a live console loader behind READY: the register-read command, keyed
+ * by the word in DATA, is serviced by re-arming READY, which nothing but the
+ * loader's command loop does. The reset afterwards clears the word it leaves
+ * in DATA.
+ */
+static int mxl862xx_sb_pdi_challenge(struct mxl862xx_priv *priv)
+{
+	int ret, err, val;
+
+	ret = mxl862xx_smdio_write(priv, MXL862XX_SB_PDI_DATA,
+				   MXL862XX_SB_PDI_RDREG_MARK);
+	if (ret < 0)
+		return ret;
+	ret = mxl862xx_smdio_write(priv, MXL862XX_SB_PDI_STAT,
+				   MXL862XX_SB_PDI_RDREG);
+	if (ret < 0)
+		return ret;
+
+	ret = read_poll_timeout(mxl862xx_smdio_read, val,
+				val < 0 || (u16)val == MXL862XX_SB_PDI_READY,
+				MXL862XX_SB_PDI_SLOW_POLL_US,
+				MXL862XX_SB_PDI_STEP_MS * 1000, false,
+				priv, MXL862XX_SB_PDI_STAT);
+	err = mxl862xx_sb_pdi_reset(priv);
+	if (val < 0)
+		return val;
+	if (err < 0)
+		return err;
+	if (ret)
+		return -ENXIO;
+
+	return 0;
 }
 
 /* Detect MCUboot rescue mode over clause-22 SMDIO alone, so the caller can rule
@@ -478,8 +515,10 @@ void mxl862xx_rescue_heal_work_fn(struct work_struct *work)
  *  - 0xf48f/0xf490: a download handshake nobody can finish; rescue, but only
  *    a power cycle gets the loader out of it.
  *  - other non-zero: running firmware, left unpoked. With @settle the loader
- *    gets one step to publish 0 or READY first, and a count outliving that is
- *    a busy loader, for a caller which has ruled a running firmware out.
+ *    gets one step to publish 0 or READY first; a count outliving that is
+ *    taken for rescue only when it is the erase of a session that died
+ *    (header length + 1), anything else for a firmware that never became
+ *    ready.
  *  - 0: wedged receive loop; the 1-byte slice-advance then says whether it
  *    still needs draining or has just finished.
  *
@@ -494,7 +533,7 @@ void mxl862xx_rescue_heal_work_fn(struct work_struct *work)
  */
 int mxl862xx_rescue_mode_detect(struct mxl862xx_priv *priv, bool settle)
 {
-	int stat, dat, ret, rb, a, d;
+	int stat, ret, rb, a, d;
 
 	/* rescue_ready gates flashing; a wedged loader needs the drain first. */
 	WRITE_ONCE(priv->rescue_ready, false);
@@ -538,43 +577,16 @@ int mxl862xx_rescue_mode_detect(struct mxl862xx_priv *priv, bool settle)
 		return -EOPNOTSUPP;
 
 	/* Console loop at READY: confirm the live mailbox with the register-read
-	 * challenge (consumes the marker from DATA and re-arms READY).
+	 * challenge. A firmware publishing 0xc55c as its status word looks the
+	 * same until then, and flashing one would be far worse than refusing
+	 * to bind, so an unserviced challenge is unusable (-ENXIO).
 	 */
 	if ((u16)stat == MXL862XX_SB_PDI_READY) {
-		ret = mxl862xx_smdio_write(priv, MXL862XX_SB_PDI_DATA,
-					   MXL862XX_SB_PDI_RDREG_MARK);
+		ret = mxl862xx_sb_pdi_challenge(priv);
 		if (ret < 0)
 			return ret;
-		ret = mxl862xx_smdio_write(priv, MXL862XX_SB_PDI_STAT,
-					   MXL862XX_SB_PDI_RDREG);
-		if (ret < 0)
-			return ret;
-		rb = mxl862xx_sb_pdi_poll_stat(priv, MXL862XX_SB_PDI_READY,
-					       MXL862XX_SB_PDI_STEP_MS);
-		dat = mxl862xx_smdio_read(priv, MXL862XX_SB_PDI_DATA);
-		ret = mxl862xx_sb_pdi_reset(priv);
-		/* Never re-arming READY fails the challenge like any other
-		 * unserviced command; report it as such rather than as a bus
-		 * timeout the bus never saw.
-		 */
-		if (rb == -ETIMEDOUT)
-			rb = -ENXIO;
-		if (rb < 0)
-			return rb;
-		if (dat < 0)
-			return dat;
-		if (ret < 0)
-			return ret;
-		if ((u16)dat != MXL862XX_SB_PDI_RDREG_MARK) {
-			WRITE_ONCE(priv->rescue_ready, true);
-			return MXL862XX_IN_RESCUE;
-		}
-		/* READY but the marker is untouched, so nothing is servicing the
-		 * mailbox. A firmware publishing 0xc55c as its status word looks
-		 * exactly like this, and flashing one would be far worse than
-		 * refusing to bind, so treat it as unusable.
-		 */
-		return -ENXIO;
+		WRITE_ONCE(priv->rescue_ready, true);
+		return MXL862XX_IN_RESCUE;
 	}
 
 	/* The download handshake lives in STAT too and outlives a mailbox
@@ -587,10 +599,14 @@ int mxl862xx_rescue_mode_detect(struct mxl862xx_priv *priv, bool settle)
 		return MXL862XX_IN_RESCUE;
 	}
 
-	/* Any other non-zero value is a running firmware, not a loader -- but
+	/* Any other non-zero value is a running firmware, not a loader, but
 	 * the loader also holds the count of a chunk it is programming or
-	 * erasing for, so let a caller that has ruled the firmware out wait a
-	 * step for the next state; a count outliving that is that busy loader.
+	 * erasing for, so let a caller whose clause-45 wait has failed give it
+	 * a step for the next state. A count that outlives the step is taken
+	 * for rescue only when it is the erase count of a session that died;
+	 * any other is taken for a firmware that answered the reset without
+	 * becoming ready, since a status word of that firmware could hold any
+	 * value.
 	 */
 	if (stat) {
 		if (!settle)
@@ -601,11 +617,16 @@ int mxl862xx_rescue_mode_detect(struct mxl862xx_priv *priv, bool settle)
 		if (stat < 0)
 			return stat;
 		if (stat == MXL862XX_SB_PDI_READY) {
+			ret = mxl862xx_sb_pdi_challenge(priv);
+			if (ret < 0)
+				return ret;
 			WRITE_ONCE(priv->rescue_ready, true);
 			return MXL862XX_IN_RESCUE;
 		}
-		if (stat)
+		if (stat == MXL862XX_FW_HDR_SIZE + 1)
 			return MXL862XX_IN_RESCUE;
+		if (stat)
+			return MXL862XX_NOT_RESCUE;
 	}
 
 	/* STAT == 0: a wedged receive loop takes a 1-byte slice-advance (feed
@@ -713,7 +734,7 @@ static int mxl862xx_flash_firmware(struct mxl862xx_priv *priv,
 	u32 word_idx = 0, data_written = 0, idx = 0;
 	unsigned long next_notify = jiffies - 1;
 	u16 word, fdata;
-	int ret, i;
+	int ret, val, i;
 
 	/* Step 1: reboot the firmware into MCUboot rescue mode */
 	if (!READ_ONCE(priv->rescue_mode)) {
@@ -783,9 +804,18 @@ static int mxl862xx_flash_firmware(struct mxl862xx_priv *priv,
 	if (ret < 0)
 		goto write_err;
 
-	/* ACK is byte count + 1 */
-	ret = mxl862xx_sb_pdi_poll_stat(priv, MXL862XX_FW_HDR_SIZE + 1,
-					MXL862XX_FW_ACK_TIMEOUT_MS);
+	/* The ACK is the count + 1, replaced by 0 as soon as the erase is done,
+	 * so wait for the count to go: a short erase retires the ACK between
+	 * two polls.
+	 */
+	ret = read_poll_timeout(mxl862xx_smdio_read, val,
+				val < 0 || (u16)val != MXL862XX_FW_HDR_SIZE,
+				10000, MXL862XX_FW_ACK_TIMEOUT_MS * 1000, false,
+				priv, MXL862XX_SB_PDI_STAT);
+	if (val < 0)
+		ret = val;
+	if (!ret && (u16)val != MXL862XX_FW_HDR_SIZE + 1 && (u16)val != 0)
+		ret = -EPROTO;
 	if (ret) {
 		dev_err(&priv->mdiodev->dev,
 			"flash: header ACK failed: %pe\n", ERR_PTR(ret));
@@ -797,7 +827,7 @@ static int mxl862xx_flash_firmware(struct mxl862xx_priv *priv,
 					MXL862XX_FW_ERASE_TIMEOUT_MS);
 	if (ret) {
 		dev_err(&priv->mdiodev->dev,
-			"flash: erase timeout: %pe\n", ERR_PTR(ret));
+			"flash: erase failed: %pe\n", ERR_PTR(ret));
 		goto no_end;
 	}
 
@@ -850,7 +880,7 @@ static int mxl862xx_flash_firmware(struct mxl862xx_priv *priv,
 			ret = mxl862xx_sb_pdi_flush_slice(priv, data_written);
 			if (ret) {
 				dev_err(&priv->mdiodev->dev,
-					"flash: write timeout at %u/%u: %pe\n",
+					"flash: write failed at %u/%u: %pe\n",
 					idx, payload_size, ERR_PTR(ret));
 				goto no_end;
 			}
@@ -870,8 +900,10 @@ static int mxl862xx_flash_firmware(struct mxl862xx_priv *priv,
 	}
 
 	if (ret) {
-		dev_err(&priv->mdiodev->dev,
-			"flash: final slice failed: %pe\n", ERR_PTR(ret));
+		/* a rejected image (-EBADMSG) has been logged where it was seen */
+		if (ret != -EBADMSG)
+			dev_err(&priv->mdiodev->dev,
+				"flash: final slice failed: %pe\n", ERR_PTR(ret));
 		goto no_end;
 	}
 
@@ -896,9 +928,9 @@ write_err:
 	dev_err(&priv->mdiodev->dev, "flash: SMDIO write failed: %pe\n",
 		ERR_PTR(ret));
 no_end:
-	/* A failure leaves the loader mid transfer; do not signal END (a STAT
-	 * write is a byte count then, and END would be misread as one, risking
-	 * a receive-counter underflow). Return the error; the caller reprobes.
+	/* A failure may leave the loader mid transfer, where a STAT write is a
+	 * byte count and END would be misread as one, risking a receive-counter
+	 * underflow, so END is never signalled here. The caller reprobes.
 	 */
 	return ret;
 }
@@ -913,7 +945,8 @@ int mxl862xx_devlink_info_get(struct dsa_switch *ds,
 
 	/* No chip-id/revision in MCUboot (needs the firmware MMD mailbox). The
 	 * fw version doubles as the "ready to flash" signal: report it only
-	 * once the loader is at a clean READY, nothing while still draining.
+	 * once the loader is at a clean READY, nothing while still draining,
+	 * and as running only, since what the flash holds is unknown here.
 	 */
 	if (READ_ONCE(priv->rescue_mode)) {
 		if (!READ_ONCE(priv->rescue_ready))
@@ -922,18 +955,14 @@ int mxl862xx_devlink_info_get(struct dsa_switch *ds,
 		snprintf(buf, sizeof(buf), "%u.%u.%u",
 			 priv->fw_version.major, priv->fw_version.minor,
 			 priv->fw_version.revision);
-		ret = devlink_info_version_running_put(req,
-				DEVLINK_INFO_VERSION_GENERIC_FW, buf);
-		if (ret)
-			return ret;
-		return devlink_info_version_stored_put(req,
+		return devlink_info_version_running_put(req,
 				DEVLINK_INFO_VERSION_GENERIC_FW, buf);
 	}
 
-	/* A 0 part number means the CHIP ID read failed or the part is
-	 * unfused; omit it rather than publish a bogus "0000" that fwupd
-	 * would match firmware against -- it then falls back to the driver
-	 * name.
+	/* A 0 part number means the CHIP ID read failed, the part is unfused
+	 * or a flash failed; omit it rather than publish a bogus "0000" that
+	 * fwupd would match firmware against, it then falls back to the
+	 * driver name.
 	 */
 	if (priv->asic_id) {
 		snprintf(buf, sizeof(buf), "%04X", priv->asic_id);
@@ -981,9 +1010,12 @@ int mxl862xx_devlink_flash_update(struct dsa_switch *ds,
 	u32 payload_size;
 	int ret, err, i;
 
-	if (params->component) {
-		NL_SET_ERR_MSG_MOD(extack, "component is not supported");
-		return -EOPNOTSUPP;
+	/* devlink registers the switch before the DSA core creates its user
+	 * ports, which it publishes without rtnl held.
+	 */
+	if (!ds->dst->setup) {
+		NL_SET_ERR_MSG_MOD(extack, "switch tree is not set up");
+		return -EBUSY;
 	}
 
 	/* Written under the instance lock this call is holding. */
@@ -992,13 +1024,13 @@ int mxl862xx_devlink_flash_update(struct dsa_switch *ds,
 		return -ENODEV;
 	}
 
-	/* A previous flash is still waiting for its reprobe: the firmware API
-	 * is short-circuited, so the raw SB PDI writes below would run against
-	 * a switch this driver no longer tracks.
+	/* A previous flash has short-circuited the firmware API until the
+	 * reprobe or a rebind, so the raw SB PDI writes below would run
+	 * against a switch this driver no longer tracks.
 	 */
 	if (priv->skip_teardown) {
 		NL_SET_ERR_MSG_MOD(extack,
-				   "a previous flash awaits its reprobe");
+				   "a previous flash left the driver awaiting reinitialisation");
 		return -EBUSY;
 	}
 
@@ -1012,7 +1044,8 @@ int mxl862xx_devlink_flash_update(struct dsa_switch *ds,
 	 * for good once it has given up on the loader.
 	 */
 	if (READ_ONCE(priv->rescue_failed)) {
-		NL_SET_ERR_MSG_MOD(extack, "download recovery failed");
+		NL_SET_ERR_MSG_MOD(extack,
+				   "switch is not flashable from this binding");
 		return -EIO;
 	}
 
@@ -1052,6 +1085,8 @@ int mxl862xx_devlink_flash_update(struct dsa_switch *ds,
 	 */
 	switchdev_deferred_process();
 	rtnl_unlock();
+	/* The bridge's host address deletions run on the DSA workqueue. */
+	dsa_flush_workqueue();
 
 	mutex_lock_nested(&priv->mdiodev->bus->mdio_lock, MDIO_MUTEX_NESTED);
 	priv->block_host = true;
@@ -1065,8 +1100,10 @@ int mxl862xx_devlink_flash_update(struct dsa_switch *ds,
 
 	ret = mxl862xx_flash_firmware(priv, params->fw, payload_size,
 				      ds->devlink);
-	if (ret)
-		NL_SET_ERR_MSG_MOD(extack, "firmware transfer failed");
+	if (ret == -EBADMSG)
+		NL_SET_ERR_MSG_MOD(extack, "loader rejected the image");
+	else if (ret)
+		NL_SET_ERR_MSG_MOD(extack, "firmware update failed");
 
 	if (!ret) {
 		mutex_lock_nested(&priv->mdiodev->bus->mdio_lock,
@@ -1090,10 +1127,10 @@ int mxl862xx_devlink_flash_update(struct dsa_switch *ds,
 	}
 
 	if (ret) {
-		/* The switch is in MCUboot with erased or partly written flash;
-		 * drop the cached identity so devlink dev info stops reporting
-		 * the pre-flash version until the reprobe re-reads the truth,
-		 * and with it the loader's clean READY state.
+		/* The loader may hold an erased or partly written image; drop
+		 * the cached identity so devlink dev info stops reporting the
+		 * pre-flash version until the reprobe re-reads the truth, and
+		 * with it the loader's clean READY state.
 		 */
 		memset(&priv->fw_version, 0, sizeof(priv->fw_version));
 		priv->asic_id = 0;
@@ -1109,14 +1146,20 @@ int mxl862xx_devlink_flash_update(struct dsa_switch *ds,
 
 	/* Reinitialise through a deferred re-probe: remove() runs with
 	 * skip_teardown set, then a fresh probe() starts against whatever
-	 * the switch now runs. The core skips the re-probe if the device
-	 * is unbound or shut down before it fires.
+	 * the switch now runs. The core drops the re-probe if the device is
+	 * unbound or deleted before it fires.
 	 */
 	err = device_schedule_reprobe(ds->dev, MXL862XX_FW_REPROBE_DELAY_MS);
-	if (!ret && err)
+	/* -EINVAL is a device being deleted, whose teardown takes over. */
+	if (err == -EINVAL)
+		err = 0;
+	if (err)
 		dev_err(ds->dev,
-			"flash: new firmware is running but re-probe could not be scheduled (%pe); unbind and rebind to reinitialise\n",
+			"flash: re-probe could not be scheduled (%pe); unbind and rebind to reinitialise\n",
 			ERR_PTR(err));
+	if (err && !ret)
+		NL_SET_ERR_MSG_MOD(extack,
+				   "new firmware is running, the driver needs rebinding");
 
 	return ret ? ret : err;
 }
