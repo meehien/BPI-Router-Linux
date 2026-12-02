@@ -46,6 +46,11 @@ module_param(qtx_sch_guard, bool, 0644);
 MODULE_PARM_DESC(qtx_sch_guard,
 		 "Bounds-check the DSA port to QDMA queue mapping (default 1)");
 
+static bool napi_threaded;
+module_param(napi_threaded, bool, 0444);
+MODULE_PARM_DESC(napi_threaded,
+		 "Run the PDMA NAPIs in kthreads from probe on (default: softirq; switch at run time with debugfs mtketh/napi_threaded)");
+
 #define MTK_ETHTOOL_STAT(x) { #x, \
 			      offsetof(struct mtk_hw_stats, x) / sizeof(u64) }
 
@@ -6717,6 +6722,12 @@ static int mtk_probe(struct platform_device *pdev)
 		goto err_deinit_ppe;
 	}
 	strcpy(eth->dummy_dev->name, "mtk_eth");
+
+	/* Before the NAPIs are added, so that their kthreads are created in
+	 * the order below (tx, rx ring 0, RSS rings, HW LRO rings).
+	 */
+	if (napi_threaded)
+		netif_threaded_enable(eth->dummy_dev);
 
 	netif_napi_add(eth->dummy_dev, &eth->tx_napi, mtk_napi_tx);
 	netif_napi_add(eth->dummy_dev, &eth->rx_napi[0].napi, mtk_napi_rx);
