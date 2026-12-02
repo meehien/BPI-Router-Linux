@@ -42,6 +42,31 @@ bool ____mt76_poll_msec(struct mt76_dev *dev, u32 offset, u32 mask, u32 val,
 }
 EXPORT_SYMBOL_GPL(____mt76_poll_msec);
 
+/* Like mt76_wcid_alloc(), but round-robin: the search starts after the
+ * index handed out last, so a freed index comes back only after all the
+ * others. A late TX status of a removed station then finds no station or
+ * another one at that index, instead of the next station that would take
+ * the lowest free index with packet ids that start again at the bottom.
+ */
+int mt76_wcid_alloc_next(u32 *mask, int size, int *next)
+{
+	int i, start = *next < size ? *next : 0;
+
+	for (i = 0; i < size; i++) {
+		int cur = (start + i) % size;
+
+		if (mask[cur / 32] & BIT(cur % 32))
+			continue;
+
+		mask[cur / 32] |= BIT(cur % 32);
+		*next = cur + 1;
+		return cur;
+	}
+
+	return -1;
+}
+EXPORT_SYMBOL_GPL(mt76_wcid_alloc_next);
+
 int mt76_wcid_alloc(u32 *mask, int size)
 {
 	int i, idx = 0, cur;
