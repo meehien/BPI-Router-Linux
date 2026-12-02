@@ -146,10 +146,16 @@ struct airtime_info {
 	s32 deficit;
 	atomic_t aql_tx_pending; /* Estimated airtime for frames pending */
 	atomic_t aql_tx_completed; /* Estimated airtime of completed frames */
+	/* aql_tx_pending split in two: low 32 bits the part in the device wide
+	 * counters, high 32 bits the part taken out of them while the station
+	 * sleeps (see ieee80211_sta_aql_park())
+	 */
+	atomic64_t aql_tx_counted;
 	u32 aql_limit_low;
 	u32 aql_limit_high;
 };
 
+void ieee80211_sta_aql_park(struct sta_info *sta, bool park);
 void ieee80211_sta_update_pending_airtime(struct ieee80211_local *local,
 					  struct sta_info *sta, u8 ac,
 					  u16 tx_airtime, bool tx_completed,

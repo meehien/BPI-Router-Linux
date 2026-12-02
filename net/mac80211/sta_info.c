@@ -764,6 +764,7 @@ __sta_info_alloc(struct ieee80211_sub_if_data *sdata,
 		sta->airtime[i].deficit = sta->airtime_weight;
 		atomic_set(&sta->airtime[i].aql_tx_pending, 0);
 		atomic_set(&sta->airtime[i].aql_tx_completed, 0);
+		atomic64_set(&sta->airtime[i].aql_tx_counted, 0);
 		sta->airtime[i].aql_limit_low = local->aql_txq_limit_low[i];
 		sta->airtime[i].aql_limit_high = local->aql_txq_limit_high[i];
 	}
@@ -1465,6 +1466,11 @@ static int __must_check __sta_info_destroy_part1(struct sta_info *sta)
 	 */
 	set_sta_flag(sta, WLAN_STA_BLOCK_BA);
 	ieee80211_sta_tear_down_BA_sessions(sta, AGG_STOP_DESTROY_STA);
+
+	/* the driver frees the frames it held for the station once it is
+	 * removed there; their TX status takes their airtime off again
+	 */
+	ieee80211_sta_aql_park(sta, false);
 
 	/*
 	 * Before removing the station from the driver there might be pending
@@ -2690,12 +2696,96 @@ void ieee80211_sta_recalc_aggregates(struct ieee80211_sta *pubsta)
 }
 EXPORT_SYMBOL(ieee80211_sta_recalc_aggregates);
 
+#define AQL_COUNTED(v)		((u32)(v))
+#define AQL_PARKED(v)		((u32)((u64)(v) >> 32))
+#define AQL_PACK(c, p)		((s64)(((u64)(p) << 32) | (u32)(c)))
+
+/*
+ * A driver with AP_LINK_PS keeps the frames it holds for a sleeping station,
+ * and its firmware may keep them until the station is removed (mt7996 does).
+ * Those frames do not use the medium while the station sleeps, but their
+ * estimated airtime stays in the device wide counters that gate every
+ * station of the AC, so a few stations that left while asleep close the AC
+ * for all others until they are removed. Take their airtime out of the device
+ * wide counters while the station sleeps and put it back when it wakes or is
+ * removed; the station's own counter and limits do not change.
+ *
+ * The move is one cmpxchg on aql_tx_counted, and the device wide counters are
+ * changed after a park and before an unpark, so that they can only be high
+ * for a moment and a concurrent TX status never takes them below zero.
+ */
+void ieee80211_sta_aql_park(struct sta_info *sta, bool park)
+{
+	struct ieee80211_local *local = sta->local;
+	int ac;
+
+	if (!wiphy_ext_feature_isset(local->hw.wiphy, NL80211_EXT_FEATURE_AQL))
+		return;
+
+	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
+		atomic64_t *v = &sta->airtime[ac].aql_tx_counted;
+		s64 old = atomic64_read(v), new;
+		u32 want, moved;
+
+		if (park) {
+			do {
+				moved = AQL_COUNTED(old);
+				if (!moved)
+					break;
+				new = AQL_PACK(0, AQL_PARKED(old) + moved);
+			} while (!atomic64_try_cmpxchg(v, &old, new));
+			if (!moved)
+				continue;
+			atomic_sub(moved, &local->aql_total_pending_airtime);
+			atomic_sub(moved, &local->aql_ac_pending_airtime[ac]);
+			continue;
+		}
+
+		want = AQL_PARKED(old);
+		if (!want)
+			continue;
+		atomic_add(want, &local->aql_total_pending_airtime);
+		atomic_add(want, &local->aql_ac_pending_airtime[ac]);
+		do {
+			moved = min(want, AQL_PARKED(old));
+			new = AQL_PACK(AQL_COUNTED(old) + moved,
+				       AQL_PARKED(old) - moved);
+		} while (moved && !atomic64_try_cmpxchg(v, &old, new));
+		if (moved < want) {
+			atomic_sub(want - moved, &local->aql_total_pending_airtime);
+			atomic_sub(want - moved, &local->aql_ac_pending_airtime[ac]);
+		}
+	}
+}
+
+/* the part of a completed frame's airtime that is in the device wide counters */
+static u32 ieee80211_sta_aql_complete(struct sta_info *sta, u8 ac, u32 airtime)
+{
+	atomic64_t *v = &sta->airtime[ac].aql_tx_counted;
+	s64 old = atomic64_read(v), new;
+	u32 c, p;
+
+	do {
+		c = min(AQL_COUNTED(old), airtime);
+		p = min(AQL_PARKED(old), airtime - c);
+		if (!c && !p)
+			break;
+		new = AQL_PACK(AQL_COUNTED(old) - c, AQL_PARKED(old) - p);
+	} while (!atomic64_try_cmpxchg(v, &old, new));
+
+	/* only a parked part is not in them; airtime the station did not
+	 * count is taken from the device wide counters as before
+	 */
+	return airtime - p;
+}
+
 void ieee80211_sta_update_pending_airtime(struct ieee80211_local *local,
 					  struct sta_info *sta, u8 ac,
 					  u16 tx_airtime, bool tx_completed,
 					  bool mcast)
 {
 	int tx_pending;
+	u32 counted = tx_airtime;
 
 	if (!wiphy_ext_feature_isset(local->hw.wiphy, NL80211_EXT_FEATURE_AQL))
 		return;
@@ -2715,12 +2805,19 @@ void ieee80211_sta_update_pending_airtime(struct ieee80211_local *local,
 	}
 
 	if (!tx_completed) {
-		if (sta)
-			atomic_add(tx_airtime,
-				   &sta->airtime[ac].aql_tx_pending);
-
+		/* the device wide counters first, so that they always hold at
+		 * least what the stations count in them (a park in between
+		 * takes out only what is already in)
+		 */
 		atomic_add(tx_airtime, &local->aql_total_pending_airtime);
 		atomic_add(tx_airtime, &local->aql_ac_pending_airtime[ac]);
+
+		if (sta) {
+			atomic_add(tx_airtime,
+				   &sta->airtime[ac].aql_tx_pending);
+			atomic64_add(tx_airtime,
+				     &sta->airtime[ac].aql_tx_counted);
+		}
 		return;
 	}
 
@@ -2734,15 +2831,19 @@ void ieee80211_sta_update_pending_airtime(struct ieee80211_local *local,
 		if (ieee80211_hw_check(&local->hw, DEFERRED_AIRTIME_REPORT))
 			atomic_add(tx_airtime,
 				   &sta->airtime[ac].aql_tx_completed);
+
+		counted = ieee80211_sta_aql_complete(sta, ac, tx_airtime);
+		if (!counted)
+			return;
 	}
 
-	atomic_sub(tx_airtime, &local->aql_total_pending_airtime);
-	tx_pending = atomic_sub_return(tx_airtime,
+	atomic_sub(counted, &local->aql_total_pending_airtime);
+	tx_pending = atomic_sub_return(counted,
 				       &local->aql_ac_pending_airtime[ac]);
 	if (WARN_ONCE(tx_pending < 0,
 		      "Device %s AC %d pending airtime underflow: %u, %u",
 		      wiphy_name(local->hw.wiphy), ac, tx_pending,
-		      tx_airtime)) {
+		      counted)) {
 		atomic_cmpxchg(&local->aql_ac_pending_airtime[ac],
 			       tx_pending, 0);
 		atomic_sub(tx_pending, &local->aql_total_pending_airtime);
