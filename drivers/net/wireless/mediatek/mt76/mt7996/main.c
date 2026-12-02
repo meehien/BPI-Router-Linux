@@ -1410,7 +1410,9 @@ mt7996_mac_sta_init_link(struct mt7996_dev *dev,
 	if (!phy)
 		return -EINVAL;
 
-	idx = mt76_wcid_alloc(dev->mt76.wcid_mask, mt7996_wtbl_sta_limit(dev));
+	idx = mt76_wcid_alloc_next(dev->mt76.wcid_mask,
+				   mt7996_wtbl_sta_limit(dev),
+				   &dev->mt76.wcid_next);
 	if (idx < 0)
 		return -ENOSPC;
 
