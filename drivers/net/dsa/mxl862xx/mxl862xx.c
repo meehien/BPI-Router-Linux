@@ -224,16 +224,16 @@ static const struct mxl862xx_evlan_rule_desc cpu_ingress_reassign[] = {
 	{ FT_NORMAL,    FT_NO_TAG,    TP_8021Q, TP_NONE,  true, EVLAN_REASSIGN },
 };
 
-/* User port egress catchall rules for tag_8021q mode.
+/* User port egress rules for tag_8021q mode.
  * Strip the outer management VID tag from CPU->user frames that were
  * not matched by any per-VID egress rule. Appended to the user port
- * egress EVLAN block when tag_8021q is active.
+ * egress EVLAN block when a management VID is assigned.
  */
 static const struct mxl862xx_evlan_rule_desc tag_8021q_egress_strip[] = {
-	/* Any outer tag + inner present: strip outer (mgmt VID) */
-	{ FT_NO_FILTER, FT_NO_FILTER, TP_NONE,  TP_NONE,  false, EVLAN_STRIP1 },
-	/* Any outer tag, no inner: strip it */
-	{ FT_NO_FILTER, FT_NO_TAG,    TP_NONE,  TP_NONE,  false, EVLAN_STRIP1 },
+	/* Outer management VID with an inner tag: strip the outer tag */
+	{ FT_NORMAL,    FT_NO_FILTER, TP_8021Q, TP_NONE,  true,  EVLAN_STRIP1 },
+	/* Outer management VID without an inner tag: strip it */
+	{ FT_NORMAL,    FT_NO_TAG,    TP_8021Q, TP_NONE,  true,  EVLAN_STRIP1 },
 };
 
 static enum dsa_tag_protocol mxl862xx_get_tag_protocol(struct dsa_switch *ds,
@@ -327,6 +327,9 @@ static int mxl862xx_read_chip_id(struct mxl862xx_priv *priv)
 	u16 chipid_l, chipid_m;
 	int ret;
 
+	priv->asic_id = 0;
+	priv->asic_rev = 0;
+
 	reg.addr = cpu_to_le32(MXL862XX_CHIPID_L);
 	ret = MXL862XX_API_READ(priv, SYS_MISC_REG_RD, reg);
 	if (ret)
@@ -351,8 +354,8 @@ static int mxl862xx_read_chip_id(struct mxl862xx_priv *priv)
  * @ds: DSA switch instance
  *
  * Poll the firmware until it reports its version and accepts
- * configuration commands, then cache the firmware version and chip ID.
- * Takes at least two seconds.
+ * configuration commands, then cache the firmware version, and the chip
+ * ID when it can be read. Takes at least two seconds.
  *
  * Return: 0 on success or a negative error code.
  */
@@ -1239,7 +1242,7 @@ static void mxl862xx_setup_rescue(struct dsa_switch *ds)
 
 	if (priv->rescue_failed) {
 		dev_warn(ds->dev,
-			 "switch in MCUboot, download recovery gave up; see Documentation/networking/devlink/mxl862xx.rst\n");
+			 "switch in MCUboot with an unfinishable download handshake, only a power cycle clears it\n");
 		return;
 	}
 
@@ -1257,7 +1260,7 @@ static int mxl862xx_setup(struct dsa_switch *ds)
 	int n_user_ports = 0, n_cpu_ports = 0, max_vlans;
 	int cpu_egress_rules, cpu_ingress_per_port;
 	int ingress_finals, vid_rules;
-	int egress_catchalls, evlan_reserved;
+	int egress_strip_rules, evlan_reserved;
 	int ret, i, rescue, port;
 	struct dsa_port *dp;
 
@@ -1268,7 +1271,7 @@ static int mxl862xx_setup(struct dsa_switch *ds)
 	 */
 	rescue = mxl862xx_rescue_mode_detect(priv, false);
 	if (rescue < 0) {
-		dev_err(ds->dev, "switch state detection failed: %pe\n",
+		dev_err(ds->dev, "switch in an unusable state: %pe\n",
 			ERR_PTR(rescue));
 		return rescue;
 	}
@@ -1284,7 +1287,7 @@ static int mxl862xx_setup(struct dsa_switch *ds)
 			rescue = mxl862xx_rescue_mode_detect(priv, true);
 			if (rescue < 0) {
 				dev_err(ds->dev,
-					"switch not responding after reset: %pe\n",
+					"switch in an unusable state after reset: %pe\n",
 					ERR_PTR(rescue));
 				return rescue;
 			}
@@ -1342,7 +1345,7 @@ static int mxl862xx_setup(struct dsa_switch *ds)
 		vid_rules = ARRAY_SIZE(vid_accept_standard);
 		cpu_egress_rules = ARRAY_SIZE(cpu_egress_tag_8021q);
 		cpu_ingress_per_port = ARRAY_SIZE(cpu_ingress_reassign);
-		egress_catchalls = ARRAY_SIZE(tag_8021q_egress_strip);
+		egress_strip_rules = ARRAY_SIZE(tag_8021q_egress_strip);
 
 		/* Ingress block: fixed at finals count (7 entries) */
 		priv->evlan_ingress_size = ingress_finals;
@@ -1354,23 +1357,23 @@ static int mxl862xx_setup(struct dsa_switch *ds)
 		/* Reserve EVLAN entries for tag_8021q:
 		 *  - virtual bridge port egress blocks (cpu_egress_rules each)
 		 *  - CPU port ingress EVLAN (cpu_ingress_per_port each)
-		 *  - user port egress catchalls for mgmt VID stripping
+		 *  - user port egress rules for management VID stripping
 		 */
 		evlan_reserved = n_user_ports * (ingress_finals +
 						 cpu_egress_rules +
 						 cpu_ingress_per_port +
-						 egress_catchalls);
+						 egress_strip_rules);
 
 		/* Egress block: remaining budget divided equally among
 		 * user ports. Each untagged VID needs vid_rules (2)
 		 * EVLAN entries for tag stripping. Tagged-only VIDs
 		 * need no EVLAN rules at all. The block also includes
-		 * space for the tag_8021q egress catchall rules.
+		 * space for the tag_8021q management VID rules.
 		 */
 		max_vlans = (MXL862XX_TOTAL_EVLAN_ENTRIES - evlan_reserved) /
 			    (n_user_ports * vid_rules);
 		priv->evlan_egress_size = vid_rules * max_vlans +
-					  egress_catchalls;
+					  egress_strip_rules;
 
 		/* VLAN Filter block: one per user port plus one per CPU
 		 * port (used in tag_8021q mode for management VIDs).
@@ -2002,7 +2005,7 @@ static int mxl862xx_evlan_program_egress(struct mxl862xx_priv *priv, int port)
 	const struct mxl862xx_evlan_rule_desc *vid_rules;
 	struct mxl862xx_vf_vid *vfv;
 	u16 old_active = blk->n_active;
-	int n_vid, n_catch, ret;
+	int n_vid, n_strip, ret;
 	u16 idx = 0, i;
 
 	if (p->vlan_filtering) {
@@ -2020,9 +2023,9 @@ static int mxl862xx_evlan_program_egress(struct mxl862xx_priv *priv, int port)
 		/* Skip the tag_8021q management VID -- it must NOT get
 		 * per-VID egress rules. The management VID arrives as
 		 * the outer tag on CPU->user frames and is stripped by
-		 * the catchall rules appended below. A per-VID rule
+		 * the management VID rules below. A per-VID rule
 		 * here would match first (NO_FILTER outer) and prevent
-		 * the catchall from stripping the tag.
+		 * the management VID rule from stripping the tag.
 		 */
 		if (p->tag_8021q_vid && vfv->vid == p->tag_8021q_vid)
 			continue;
@@ -2048,23 +2051,23 @@ static int mxl862xx_evlan_program_egress(struct mxl862xx_priv *priv, int port)
 		}
 	}
 
-	/* In tag_8021q mode, append catchall rules that strip the outer
-	 * management VID tag from CPU->user frames. The management VID
-	 * is kept through the forwarding pipeline (CPU ingress EVLAN
-	 * only reassigns the bridge port, without stripping) and must
-	 * be removed here before the frame exits the user port.
+	/* The CPU ingress EVLAN keeps the outer management tag when it
+	 * reassigns the bridge port. The tag is carried through forwarding
+	 * and removed here before the frame exits the user port. A port
+	 * without a management VID has no management tag to strip.
 	 */
-	if (priv->tag_proto == DSA_TAG_PROTO_MXL862_8021Q) {
-		n_catch = ARRAY_SIZE(tag_8021q_egress_strip);
+	if (priv->tag_proto == DSA_TAG_PROTO_MXL862_8021Q && p->tag_8021q_vid) {
+		n_strip = ARRAY_SIZE(tag_8021q_egress_strip);
 
-		if (idx + n_catch > blk->block_size)
+		if (idx + n_strip > blk->block_size)
 			return -ENOSPC;
 
-		for (i = 0; i < n_catch; i++) {
+		for (i = 0; i < n_strip; i++) {
 			ret = mxl862xx_evlan_write_rule(priv, blk->block_id,
 							idx++,
 							&tag_8021q_egress_strip[i],
-							0, false, 0, 0);
+							p->tag_8021q_vid,
+							false, 0, 0);
 			if (ret)
 				return ret;
 		}
@@ -2598,6 +2601,7 @@ static int mxl862xx_lag_disable_pmapper(struct dsa_switch *ds, u16 bp_id)
 	bp_cfg.bridge_port_id = cpu_to_le16(bp_id);
 	bp_cfg.mask = cpu_to_le32(
 		MXL862XX_BRIDGE_PORT_CONFIG_MASK_EGRESS_CTP_MAPPING);
+	bp_cfg.dest_logical_port_id = bp_id;
 	bp_cfg.pmapper_enable = 0;
 
 	return MXL862XX_API_WRITE(priv, MXL862XX_BRIDGEPORT_CONFIGSET, bp_cfg);
@@ -3168,7 +3172,7 @@ static int mxl862xx_refresh_cpu_targets(struct dsa_switch *ds)
 		port = dp->index;
 
 		/* Reprogram user port egress EVLAN to add or remove the
-		 * tag_8021q management VID strip catchalls.
+		 * tag_8021q management VID stripping rules.
 		 */
 		ret = mxl862xx_evlan_program_egress(priv, port);
 		if (ret)
@@ -3929,11 +3933,9 @@ static int mxl862xx_port_mdb_add(struct dsa_switch *ds, int port,
 				       mdb->vid);
 	/* A flash blocks the API (-EBUSY) and its teardown drops the MAC
 	 * table (-ENODEV); there is then nothing to program, and the reprobe
-	 * rebuilds the configuration. See mxl862xx_port_mdb_del().
+	 * starts from a fresh configuration. See mxl862xx_port_mdb_del().
 	 */
-	if ((ret == -EBUSY && priv->block_host) ||
-	    (ret == -ENODEV &&
-	     (priv->skip_teardown || READ_ONCE(priv->rescue_mode))))
+	if ((ret == -EBUSY || ret == -ENODEV) && mxl862xx_api_gated(priv))
 		return 0;
 	if (ret)
 		return ret;
@@ -4009,13 +4011,11 @@ static int mxl862xx_port_mdb_del(struct dsa_switch *ds, int port,
 	ret = mxl862xx_mdb_del_from_fid(ds, mdb, fid,
 					 mxl862xx_fdb_bridge_port(ds, port, db),
 					 mdb->vid);
-	/* A flash blocks the API (-EBUSY); its teardown or MCUboot drops the
-	 * MAC table (-ENODEV); a delete then has nothing to do. Outside these,
+	/* A flash blocks the API (-EBUSY) and its teardown drops the MAC
+	 * table (-ENODEV); a delete then has nothing to do. Outside these,
 	 * both are bus errors and must be reported.
 	 */
-	if ((ret == -EBUSY && priv->block_host) ||
-	    (ret == -ENODEV &&
-	     (priv->skip_teardown || READ_ONCE(priv->rescue_mode))))
+	if ((ret == -EBUSY || ret == -ENODEV) && mxl862xx_api_gated(priv))
 		return 0;
 	if (ret)
 		return ret;
@@ -4333,6 +4333,11 @@ static void mxl862xx_get_ethtool_stats(struct dsa_switch *ds, int port,
 	void *field;
 
 	ret = mxl862xx_read_rmon(ds, port, &cnt);
+	/* The flash gates refuse with these, and ethtool -S needs no privilege
+	 * to reach them, so they must not log.
+	 */
+	if ((ret == -EBUSY || ret == -ENODEV) && mxl862xx_api_gated(ds->priv))
+		return;
 	if (ret) {
 		dev_err(ds->dev, "failed to read RMON stats on port %d\n", port);
 		return;
@@ -4693,13 +4698,13 @@ static void mxl862xx_remove(struct mdio_device *mdiodev)
 
 	priv = ds->priv;
 
+	set_bit(MXL862XX_FLAG_WORK_STOPPED, &priv->flags);
+
 	/* Wait out a flash in flight and bar a new one before the DSA core
 	 * frees the user netdevs; the devlink instance lock does not cover
 	 * that free, which dsa_unregister_switch() reaches first.
 	 */
 	mxl862xx_flash_shutdown(ds);
-
-	set_bit(MXL862XX_FLAG_WORK_STOPPED, &priv->flags);
 
 	/* Tear down tag_8021q under RTNL before dsa_unregister_switch().
 	 * dsa_tag_8021q_unregister() calls vlan_vid_del() which needs
@@ -4738,11 +4743,12 @@ static void mxl862xx_shutdown(struct mdio_device *mdiodev)
 
 	priv = ds->priv;
 
+	set_bit(MXL862XX_FLAG_WORK_STOPPED, &priv->flags);
+
 	mxl862xx_flash_shutdown(ds);
 
 	dsa_switch_shutdown(ds);
 
-	set_bit(MXL862XX_FLAG_WORK_STOPPED, &priv->flags);
 	disable_delayed_work_sync(&priv->stats_work);
 
 	mxl862xx_host_shutdown(priv);
