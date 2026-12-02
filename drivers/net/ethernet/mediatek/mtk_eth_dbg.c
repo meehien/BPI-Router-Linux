@@ -21,6 +21,7 @@
 #include <linux/u64_stats_sync.h>
 #include <linux/dma-mapping.h>
 #include <linux/netdevice.h>
+#include <linux/rtnetlink.h>
 #include <linux/ctype.h>
 #include <linux/debugfs.h>
 #include <linux/of_mdio.h>
@@ -726,6 +727,88 @@ void mtketh_debugfs_exit(struct mtk_eth *eth)
 	debugfs_remove_recursive(eth_debug.root);
 }
 
+static int mtketh_napi_threaded_get(void *data, u64 *val)
+{
+	struct mtk_eth *eth = data;
+
+	*val = READ_ONCE(eth->dummy_dev->threaded);
+
+	return 0;
+}
+
+/* The PDMA NAPIs hang off a dummy netdev that is never registered, so
+ * /sys/class/net/<dev>/threaded and the netlink napi-set do not reach them.
+ *
+ * Switch only while the DMA runs. A disabled NAPI keeps NAPI_STATE_SCHED,
+ * and leaving threaded mode waits for every NAPI to be idle or owned by its
+ * kthread, which a disabled one never is. rtnl serialises against
+ * mtk_open(), mtk_stop(), the rx buffer length work and the reset work,
+ * the only paths that disable the NAPIs, so dma_refcnt is stable here.
+ */
+static int mtketh_napi_threaded_set(void *data, u64 val)
+{
+	struct mtk_eth *eth = data;
+	int err;
+
+	if (val > 1)
+		return -EINVAL;
+
+	rtnl_lock();
+	if (!refcount_read(&eth->dma_refcnt))
+		err = -EBUSY;
+	else
+		err = dev_set_threaded(eth->dummy_dev,
+				       val ? NETDEV_NAPI_THREADED_ENABLED :
+					     NETDEV_NAPI_THREADED_DISABLED);
+	rtnl_unlock();
+
+	return err;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(fops_napi_threaded, mtketh_napi_threaded_get,
+			 mtketh_napi_threaded_set, "%llu\n");
+
+static void mtketh_napi_line(struct seq_file *m, const char *role,
+			     struct napi_struct *napi)
+{
+	struct task_struct *t = READ_ONCE(napi->thread);
+
+	seq_printf(m, "%s %d %u\n", role, t ? task_pid_nr(t) : -1,
+		   READ_ONCE(napi->napi_id));
+}
+
+/* One line per PDMA NAPI: role, kthread pid (-1 in softirq mode), NAPI id.
+ * The kthreads all carry the dummy netdev's name, so this is how a script
+ * tells them apart, in whatever order they were created.
+ */
+static int mtketh_napi_show(struct seq_file *m, void *private)
+{
+	struct mtk_eth *eth = m->private;
+	char role[8];
+	int i;
+
+	rtnl_lock();
+	mtketh_napi_line(m, "tx", &eth->tx_napi);
+	mtketh_napi_line(m, "rx0", &eth->rx_napi[0].napi);
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSS)) {
+		for (i = 1; i < MTK_RX_RSS_NUM(eth); i++) {
+			snprintf(role, sizeof(role), "rss%d", i);
+			mtketh_napi_line(m, role,
+					 &eth->rx_napi[MTK_RSS_RING(i)].napi);
+		}
+	}
+	if (eth->hwlro) {
+		for (i = 0; i < MTK_HW_LRO_RING_NUM(eth); i++) {
+			snprintf(role, sizeof(role), "lro%d", i);
+			mtketh_napi_line(m, role,
+					 &eth->rx_napi[MTK_HW_LRO_RING(eth, i)].napi);
+		}
+	}
+	rtnl_unlock();
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mtketh_napi);
+
 int mtketh_debugfs_init(struct mtk_eth *eth)
 {
 	char name[16];
@@ -743,6 +826,10 @@ int mtketh_debugfs_init(struct mtk_eth *eth)
 			    eth_debug.root, eth, &fops_reg_w);
 	debugfs_create_file("reset", 0444,
 			    eth_debug.root, eth, &fops_eth_reset);
+	debugfs_create_file_unsafe("napi_threaded", 0600,
+				   eth_debug.root, eth, &fops_napi_threaded);
+	debugfs_create_file("napi", 0400, eth_debug.root, eth,
+			    &mtketh_napi_fops);
 	if (mt7530_exist(eth)) {
 		debugfs_create_file("mt7530sw_regs", 0444,
 				    eth_debug.root, eth,
