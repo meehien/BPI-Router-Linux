@@ -622,6 +622,8 @@ struct mt7996_dev {
 	struct {
 		u8 type:4;
 		u8 fem:4;
+		/* MT_PAD_GPIO as read for the type */
+		u32 strap;
 	} var;
 };
 
