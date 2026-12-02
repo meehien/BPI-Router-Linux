@@ -27,6 +27,7 @@ enum {
 	(_var = (((_var) + 1) % (_size)))
 
 int mt76_wcid_alloc(u32 *mask, int size);
+int mt76_wcid_alloc_next(u32 *mask, int size, int *next);
 
 static inline void
 mt76_wcid_mask_set(u32 *mask, int idx)

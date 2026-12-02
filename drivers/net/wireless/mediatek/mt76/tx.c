@@ -152,8 +152,11 @@ mt76_tx_status_skb_add(struct mt76_dev *dev, struct mt76_wcid *wcid,
 		goto out;
 	}
 
-	pid = idr_alloc(&wcid->pktid, skb, MT_PACKET_ID_FIRST,
-			MT_PACKET_ID_MASK, GFP_ATOMIC);
+	/* cyclic: an id freed by a timed out status is not reused at once,
+	 * so a late TX status for it cannot complete the next frame
+	 */
+	pid = idr_alloc_cyclic(&wcid->pktid, skb, MT_PACKET_ID_FIRST,
+			       MT_PACKET_ID_MASK, GFP_ATOMIC);
 	if (pid < 0) {
 		pid = MT_PACKET_ID_NO_SKB;
 		goto out;
