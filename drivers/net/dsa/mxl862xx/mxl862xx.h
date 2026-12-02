@@ -350,12 +350,16 @@ struct mxl862xx_fw_version {
  *                      before CRC-triggered shutdown and cleared after;
  *                      %MXL862XX_FLAG_WORK_STOPPED is set before cancelling
  *                      stats_work to prevent rescheduling during teardown
+ *                      and a flash, and ends the rescue drain and its
+ *                      reprobe hand-off
  * @tag_proto:          active DSA tag protocol (native or 8021q)
  * @drop_meter:         index of the single shared zero-rate firmware meter
  *                      used to unconditionally drop traffic (used to block
  *                      flooding)
- * @fw_version:         cached firmware version, populated at probe and
- *                      compared with MXL862XX_FW_VER_MIN()
+ * @fw_version:         cached firmware version, compared with
+ *                      MXL862XX_FW_VER_MIN(); refreshed by
+ *                      mxl862xx_wait_ready() after a flash and cleared by
+ *                      a failed one until the reprobe
  * @asic_id:            chip part number read from the CHIP ID registers,
  *                      reported as the devlink "asic.id" fixed version
  * @asic_rev:           chip version read from the CHIP ID registers,
@@ -384,7 +388,8 @@ struct mxl862xx_fw_version {
  *                      reads still reach the bus
  * @flash_owner:        task running the post-flash readiness poll; only its
  *                      own firmware reads pass block_host
- * @skip_teardown:      during the post-flash reprobe teardown, a host
+ * @skip_teardown:      from the end of a flash until the reprobe, or a rebind
+ *                      when the reprobe could not be scheduled, a host
  *                      firmware read fails with -ENODEV and a write reports
  *                      success without touching the bus
  * @shutting_down:      set under the devlink instance lock once ->shutdown()
@@ -397,9 +402,10 @@ struct mxl862xx_fw_version {
  *                      readers outside that lock use READ_ONCE().
  * @rescue_ready:       (rescue_mode) loader is at a clean READY and will accept
  *                      a flash; false while rescue_heal_work is draining
- * @rescue_failed:      (rescue_mode) the loader cannot accept a flash; the
- *                      remedy depends on the cause and is described in
- *                      Documentation/networking/devlink/mxl862xx.rst
+ * @rescue_failed:      (rescue_mode) no flash is possible from this binding:
+ *                      an unfinishable handshake, a failed drain or a
+ *                      re-probe that could not be scheduled; the log names
+ *                      the cause, the devlink documentation the remedy
  * @rescue_heal_work:   background self-heal draining a wedged download to READY
  * @cpu_trap_fid:       firmware bridge FID allocated for PCE-trapped frames;
  *                      configured with uc/mc/bc flood all enabled so that
