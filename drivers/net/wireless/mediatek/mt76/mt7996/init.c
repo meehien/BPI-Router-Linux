@@ -1212,6 +1212,19 @@ out:
 	}
 }
 
+/* the MT_PAD_GPIO bits the variant type is read from */
+static u32 mt7996_variant_strap_mask(struct mt7996_dev *dev)
+{
+	switch (mt76_chip(&dev->mt76)) {
+	case MT7996_DEVICE_ID:
+		return MT_PAD_GPIO_2ADIE_TBTC;
+	case MT7992_DEVICE_ID:
+		return MT_PAD_GPIO_ADIE_SINGLE | MT_PAD_GPIO_ADIE_COMB_7992;
+	default:
+		return 0;
+	}
+}
+
 static int mt7996_variant_type_init(struct mt7996_dev *dev)
 {
 	u32 val = mt76_rr(dev, MT_PAD_GPIO);
@@ -1240,6 +1253,9 @@ static int mt7996_variant_type_init(struct mt7996_dev *dev)
 	}
 
 	dev->var.type = var_type;
+	dev->var.strap = val;
+	dev_info(dev->mt76.dev, "variant type %u, pad gpio 0x%08x\n",
+		 var_type, val);
 	return 0;
 }
 
@@ -1248,9 +1264,21 @@ static int mt7996_variant_fem_init(struct mt7996_dev *dev)
 #define MT7976C_EFUSE_OFFSET	0x470
 	u8 buf[MT7996_EEPROM_BLOCK_SIZE], idx, adie_idx, adie_comb;
 	u32 regval, val = mt76_rr(dev, MT_PAD_GPIO);
+	u32 mask = mt7996_variant_strap_mask(dev);
 	u16 adie_id, adie_ver;
 	bool is_7976c;
 	int ret;
+
+	/* The firmware set was chosen from the first read. If the strap
+	 * reads differently now, one of the two reads is wrong and the
+	 * firmware may not be the one for this card: do not run it.
+	 */
+	if ((val ^ dev->var.strap) & mask) {
+		dev_err(dev->mt76.dev,
+			"variant strap changed: pad gpio 0x%08x for type %u, 0x%08x now (mask 0x%08x)\n",
+			dev->var.strap, dev->var.type, val, mask);
+		return -EIO;
+	}
 
 	if (is_mt7992(&dev->mt76)) {
 		adie_idx = (val & MT_PAD_GPIO_ADIE_SINGLE) ? 0 : 1;
