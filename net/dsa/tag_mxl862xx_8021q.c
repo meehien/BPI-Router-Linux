@@ -9,9 +9,11 @@
  */
 
 #include <linux/dsa/8021q.h>
+#include <linux/etherdevice.h>
 
 #include "tag.h"
 #include "tag_8021q.h"
+#include "tag_mxl862xx.h"
 
 #define MXL862_8021Q_NAME "mxl862xx-8021q"
 
@@ -23,7 +25,12 @@ static struct sk_buff *mxl862_8021q_xmit(struct sk_buff *skb,
 	u16 queue_mapping = skb_get_queue_mapping(skb);
 	u8 pcp = netdev_txq_to_tc(netdev, queue_mapping);
 
-	/* Tag the frame for the conduit's per-port TX queue */
+	/*
+	 * Re-key skb->queue_mapping to the DSA user port index so that
+	 * conduit drivers (e.g. mtk_eth_soc) can map it to a per-port
+	 * QDMA TX queue. Must happen after reading the original
+	 * queue_mapping for PCP derivation.
+	 */
 	skb_set_queue_mapping(skb, dp->index);
 
 	return dsa_8021q_xmit(skb, netdev, ETH_P_8021Q,
@@ -48,7 +55,10 @@ static struct sk_buff *mxl862_8021q_rcv(struct sk_buff *skb,
 		return NULL;
 	}
 
-	dsa_default_offload_fwd_mark(skb);
+	if (likely(!is_link_local_ether_addr(eth_hdr(skb)->h_dest) &&
+		   !mxl862_rcv_is_snoop_trapped(skb, eth_hdr(skb)->h_proto,
+						0)))
+		dsa_default_offload_fwd_mark(skb);
 
 	return skb;
 }
