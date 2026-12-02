@@ -211,6 +211,20 @@ void cfg80211_auth_timeout(struct net_device *dev, const u8 *addr)
 }
 EXPORT_SYMBOL(cfg80211_auth_timeout);
 
+static void cfg80211_unhold_link_bss_list(struct wiphy *wiphy,
+					  struct cfg80211_bss **links)
+{
+	for (int i = 0; i < IEEE80211_MLD_MAX_NUM_LINKS; i++) {
+		struct cfg80211_bss *bss = links[i];
+
+		if (!bss)
+			continue;
+
+		cfg80211_unhold_bss(bss_from_pub(bss));
+		cfg80211_put_bss(wiphy, bss);
+	}
+}
+
 void cfg80211_assoc_failure(struct net_device *dev,
 			    struct cfg80211_assoc_failure *data)
 {
@@ -218,7 +232,6 @@ void cfg80211_assoc_failure(struct net_device *dev,
 	struct wiphy *wiphy = wdev->wiphy;
 	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
 	const u8 *addr = data->ap_mld_addr ?: data->bss[0]->bssid;
-	int i;
 
 	trace_cfg80211_send_assoc_failure(dev, data);
 
@@ -229,15 +242,7 @@ void cfg80211_assoc_failure(struct net_device *dev,
 		cfg80211_sme_abandon_assoc(wdev);
 	}
 
-	for (i = 0; i < ARRAY_SIZE(data->bss); i++) {
-		struct cfg80211_bss *bss = data->bss[i];
-
-		if (!bss)
-			continue;
-
-		cfg80211_unhold_bss(bss_from_pub(bss));
-		cfg80211_put_bss(wiphy, bss);
-	}
+	cfg80211_unhold_link_bss_list(wiphy, data->bss);
 }
 EXPORT_SYMBOL(cfg80211_assoc_failure);
 
@@ -892,14 +897,13 @@ static bool cfg80211_allowed_random_address(struct wireless_dev *wdev,
 	return false;
 }
 
-int cfg80211_mlme_mgmt_tx(struct cfg80211_registered_device *rdev,
-			  struct wireless_dev *wdev,
-			  struct cfg80211_mgmt_tx_params *params, u64 cookie)
+static int cfg80211_mgmt_tx_check(struct cfg80211_registered_device *rdev,
+				  struct wireless_dev *wdev,
+				  enum nl80211_iftype iftype,
+				  struct cfg80211_mgmt_tx_params *params)
 {
 	const struct ieee80211_mgmt *mgmt;
 	u16 stype;
-
-	lockdep_assert_wiphy(&rdev->wiphy);
 
 	if (!wdev->wiphy->mgmt_stypes)
 		return -EOPNOTSUPP;
@@ -917,14 +921,14 @@ int cfg80211_mlme_mgmt_tx(struct cfg80211_registered_device *rdev,
 		return -EINVAL;
 
 	stype = le16_to_cpu(mgmt->frame_control) & IEEE80211_FCTL_STYPE;
-	if (!(wdev->wiphy->mgmt_stypes[wdev->iftype].tx & BIT(stype >> 4)))
+	if (!(wdev->wiphy->mgmt_stypes[iftype].tx & BIT(stype >> 4)))
 		return -EINVAL;
 
 	if (ieee80211_is_action(mgmt->frame_control) &&
 	    mgmt->u.action.category != WLAN_CATEGORY_PUBLIC) {
 		int err = 0;
 
-		switch (wdev->iftype) {
+		switch (iftype) {
 		case NL80211_IFTYPE_ADHOC:
 			/*
 			 * check for IBSS DA must be done by driver as
@@ -1003,8 +1007,53 @@ int cfg80211_mlme_mgmt_tx(struct cfg80211_registered_device *rdev,
 	    !cfg80211_allowed_random_address(wdev, mgmt))
 		return -EINVAL;
 
+	return 0;
+}
+
+int cfg80211_mlme_mgmt_tx(struct cfg80211_registered_device *rdev,
+			  struct wireless_dev *wdev,
+			  struct cfg80211_mgmt_tx_params *params, u64 cookie)
+{
+	int err;
+
+	lockdep_assert_wiphy(&rdev->wiphy);
+
+	err = cfg80211_mgmt_tx_check(rdev, wdev, wdev->iftype, params);
+	if (err)
+		return err;
+
 	/* Transmit the management frame as requested by user space */
 	return rdev_mgmt_tx(rdev, wdev, params, cookie);
+}
+
+int cfg80211_mlme_mgmt_tx_unlocked(struct cfg80211_registered_device *rdev,
+				   struct wireless_dev *wdev,
+				   struct cfg80211_mgmt_tx_params *params,
+				   u64 cookie)
+{
+	/* can change concurrently, so read only once */
+	enum nl80211_iftype iftype = READ_ONCE(wdev->iftype);
+	int err;
+
+	if (!rdev->ops->mgmt_tx_unlocked)
+		return -EAGAIN;
+
+	switch (iftype) {
+	case NL80211_IFTYPE_AP:
+	case NL80211_IFTYPE_P2P_GO:
+	case NL80211_IFTYPE_NAN:
+	case NL80211_IFTYPE_NAN_DATA:
+		break;
+	default:
+		/* the checks for other interface types need the wiphy mutex */
+		return -EAGAIN;
+	}
+
+	err = cfg80211_mgmt_tx_check(rdev, wdev, iftype, params);
+	if (err)
+		return err;
+
+	return rdev_mgmt_tx_unlocked(rdev, wdev, params, cookie);
 }
 
 bool cfg80211_rx_mgmt_ext(struct wireless_dev *wdev,
@@ -1070,25 +1119,75 @@ void cfg80211_sched_dfs_chan_update(struct cfg80211_registered_device *rdev)
 	queue_delayed_work(cfg80211_wq, &rdev->dfs_update_channels_wk, 0);
 }
 
+struct cfg80211_dfs_chan_expiry {
+	struct ieee80211_channel *chan;
+	unsigned long entered;
+	enum nl80211_dfs_state state;
+	enum nl80211_radar_event event;
+};
+
+static bool cfg80211_dfs_chan_expire(struct cfg80211_registered_device *rdev,
+				     struct cfg80211_dfs_chan_expiry *exp,
+				     struct cfg80211_chan_def *chandef)
+{
+	struct ieee80211_channel *c = exp->chan;
+
+	guard(wiphy)(&rdev->wiphy);
+
+	/* the state may have changed while the wiphy wasn't locked */
+	if (c->dfs_state != exp->state || c->dfs_state_entered != exp->entered)
+		return false;
+
+	c->dfs_state = NL80211_DFS_USABLE;
+	c->dfs_state_entered = jiffies;
+
+	cfg80211_chandef_create(chandef, c, NL80211_CHAN_NO_HT);
+
+	nl80211_radar_notify(rdev, chandef, exp->event, NULL, GFP_KERNEL);
+
+	return true;
+}
+
 void cfg80211_dfs_channels_update_work(struct work_struct *work)
 {
 	struct delayed_work *delayed_work = to_delayed_work(work);
+	struct cfg80211_dfs_chan_expiry *expired;
 	struct cfg80211_registered_device *rdev;
 	struct cfg80211_chan_def chandef;
 	struct ieee80211_supported_band *sband;
 	struct ieee80211_channel *c;
 	struct wiphy *wiphy;
-	bool check_again = false;
+	bool check_again = false, pre_cac_allowed;
 	unsigned long timeout, next_time = 0;
 	unsigned long time_dfs_update;
 	enum nl80211_radar_event radar_event;
+	unsigned int n_chans = 0, n_expired = 0;
 	int bandid, i;
 
 	rdev = container_of(delayed_work, struct cfg80211_registered_device,
 			    dfs_update_channels_wk);
 	wiphy = &rdev->wiphy;
 
-	rtnl_lock();
+	mutex_lock(&cfg80211_mutex);
+	wiphy_lock(wiphy);
+	for (bandid = 0; bandid < NUM_NL80211_BANDS; bandid++) {
+		if (wiphy->bands[bandid])
+			n_chans += wiphy->bands[bandid]->n_channels;
+	}
+
+	expired = kvzalloc_objs(*expired, n_chans);
+	if (!expired) {
+		/* hmm - retry later */
+		queue_delayed_work(cfg80211_wq,
+				   &rdev->dfs_update_channels_wk,
+				   HZ);
+		wiphy_unlock(wiphy);
+		mutex_unlock(&cfg80211_mutex);
+		return;
+	}
+
+	pre_cac_allowed = regulatory_pre_cac_allowed(wiphy);
+
 	for (bandid = 0; bandid < NUM_NL80211_BANDS; bandid++) {
 		sband = wiphy->bands[bandid];
 		if (!sband)
@@ -1108,8 +1207,7 @@ void cfg80211_dfs_channels_update_work(struct work_struct *work)
 				time_dfs_update = IEEE80211_DFS_MIN_NOP_TIME_MS;
 				radar_event = NL80211_RADAR_NOP_FINISHED;
 			} else {
-				if (regulatory_pre_cac_allowed(wiphy) ||
-				    cfg80211_any_wiphy_oper_chan(wiphy, c))
+				if (pre_cac_allowed)
 					continue;
 
 				time_dfs_update = REG_PRE_CAC_EXPIRY_GRACE_MS;
@@ -1120,19 +1218,11 @@ void cfg80211_dfs_channels_update_work(struct work_struct *work)
 				  msecs_to_jiffies(time_dfs_update);
 
 			if (time_after_eq(jiffies, timeout)) {
-				c->dfs_state = NL80211_DFS_USABLE;
-				c->dfs_state_entered = jiffies;
-
-				cfg80211_chandef_create(&chandef, c,
-							NL80211_CHAN_NO_HT);
-
-				nl80211_radar_notify(rdev, &chandef,
-						     radar_event, NULL,
-						     GFP_ATOMIC);
-
-				regulatory_propagate_dfs_state(wiphy, &chandef,
-							       c->dfs_state,
-							       radar_event);
+				expired[n_expired].chan = c;
+				expired[n_expired].state = c->dfs_state;
+				expired[n_expired].entered = c->dfs_state_entered;
+				expired[n_expired].event = radar_event;
+				n_expired++;
 				continue;
 			}
 
@@ -1143,7 +1233,24 @@ void cfg80211_dfs_channels_update_work(struct work_struct *work)
 			check_again = true;
 		}
 	}
-	rtnl_unlock();
+	wiphy_unlock(wiphy);
+
+	/* these lock the wiphys, so must be done without holding ours */
+	for (i = 0; i < n_expired; i++) {
+		if (expired[i].event == NL80211_RADAR_PRE_CAC_EXPIRED &&
+		    cfg80211_any_wiphy_oper_chan(wiphy, expired[i].chan))
+			continue;
+
+		if (!cfg80211_dfs_chan_expire(rdev, &expired[i], &chandef))
+			continue;
+
+		regulatory_propagate_dfs_state(wiphy, &chandef,
+					       NL80211_DFS_USABLE,
+					       expired[i].event);
+	}
+	mutex_unlock(&cfg80211_mutex);
+
+	kvfree(expired);
 
 	/* reschedule if there are other channels waiting to be cleared again */
 	if (check_again)
@@ -1475,3 +1582,204 @@ void cfg80211_mlo_reconf_add_done(struct net_device *dev,
 	nl80211_mlo_reconf_add_done(dev, data);
 }
 EXPORT_SYMBOL(cfg80211_mlo_reconf_add_done);
+
+static bool cfg80211_st_check_ssid(struct wireless_dev *wdev,
+				   struct cfg80211_st_prep_request *req)
+{
+	if (!wdev->u.client.ssid_len)
+		return false;
+
+	guard(rcu)();
+
+	for (int link_id = 0; link_id < ARRAY_SIZE(req->links); link_id++) {
+		const struct element *ssid;
+
+		if (!req->links[link_id].bss)
+			continue;
+
+		/*
+		 * Check SSID, but don't bother for hidden networks.
+		 * Yes, this ignores the old-style "zeroed out SSID"
+		 * hidden networks, I _really_ hope those don't exist
+		 * any more ...
+		 */
+		ssid = ieee80211_bss_get_elem(req->links[link_id].bss,
+					      WLAN_EID_SSID);
+		if (!ssid ||
+		    (ssid->datalen &&
+		     (ssid->datalen != wdev->u.client.ssid_len ||
+		      memcmp(ssid->data, wdev->u.client.ssid, ssid->datalen))))
+			return false;
+	}
+
+	return true;
+}
+
+int cfg80211_prepare_st(struct cfg80211_registered_device *rdev,
+			struct net_device *dev,
+			struct cfg80211_st_prep_request *req)
+{
+	struct wireless_dev *wdev = dev->ieee80211_ptr;
+	int link_id, err;
+
+	lockdep_assert_wiphy(wdev->wiphy);
+
+	if (!cfg80211_st_check_ssid(wdev, req)) {
+		for (link_id = 0; link_id < ARRAY_SIZE(req->links); link_id++)
+			cfg80211_put_bss(&rdev->wiphy, req->links[link_id].bss);
+		return -EINVAL;
+	}
+
+	/*
+	 * The caller passes ownership of one reference per target BSS; take a
+	 * hold in addition so the BSSes stay in the scan list for the duration
+	 * of the transition. On success ownership of the reference and hold
+	 * passes to the driver, which hands each one back via the preparation
+	 * response (rejected links), the transition switch callback (accepted
+	 * links) or the abandon callback.
+	 */
+	for (link_id = 0; link_id < ARRAY_SIZE(req->links); link_id++) {
+		if (!req->links[link_id].bss)
+			continue;
+		cfg80211_hold_bss(bss_from_pub(req->links[link_id].bss));
+	}
+
+	err = rdev_prepare_st(rdev, dev, req);
+	if (err) {
+		for (link_id = 0; link_id < ARRAY_SIZE(req->links); link_id++) {
+			if (!req->links[link_id].bss)
+				continue;
+			cfg80211_unhold_bss(bss_from_pub(req->links[link_id].bss));
+			cfg80211_put_bss(&rdev->wiphy, req->links[link_id].bss);
+		}
+	}
+
+	return err;
+}
+
+void cfg80211_rx_st_preparation_response(struct net_device *dev,
+					 struct cfg80211_st_preparation_resp_data *data)
+{
+	struct wireless_dev *wdev = dev->ieee80211_ptr;
+	struct wiphy *wiphy = wdev->wiphy;
+	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
+
+	lockdep_assert_wiphy(wiphy);
+
+	trace_cfg80211_rx_st_preparation_response(dev, data->ap_mld_addr,
+						  data->buf, data->len,
+						  data->links);
+
+	if (WARN_ON(!wdev->valid_links))
+		return;
+
+	if (WARN_ON(wdev->iftype != NL80211_IFTYPE_STATION &&
+		    wdev->iftype != NL80211_IFTYPE_P2P_CLIENT))
+		return;
+
+	/* release the rejected links handed back by the driver */
+	cfg80211_unhold_link_bss_list(wiphy, data->links);
+
+	nl80211_st_preparation_response(rdev, dev, data);
+}
+EXPORT_SYMBOL(cfg80211_rx_st_preparation_response);
+
+void cfg80211_rx_st_execution_response(struct net_device *dev,
+				       struct cfg80211_st_execution_resp_data *data)
+{
+	struct wireless_dev *wdev = dev->ieee80211_ptr;
+	struct wiphy *wiphy = wdev->wiphy;
+	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
+
+	lockdep_assert_wiphy(wiphy);
+
+	trace_cfg80211_rx_st_execution_response(dev, data);
+
+	if (WARN_ON(!wdev->valid_links))
+		return;
+
+	if (WARN_ON(wdev->iftype != NL80211_IFTYPE_STATION &&
+		    wdev->iftype != NL80211_IFTYPE_P2P_CLIENT))
+		return;
+
+	nl80211_st_execution_response(rdev, dev, data);
+}
+EXPORT_SYMBOL(cfg80211_rx_st_execution_response);
+
+void cfg80211_st_switched(struct net_device *dev,
+			  struct cfg80211_st_switched_data *data)
+{
+	struct wireless_dev *wdev = dev->ieee80211_ptr;
+	struct wiphy *wiphy = wdev->wiphy;
+
+	lockdep_assert_wiphy(wiphy);
+
+	trace_cfg80211_st_switched(dev, data);
+
+	if (WARN_ON(!wdev->valid_links))
+		return;
+
+	if (WARN_ON(wdev->iftype != NL80211_IFTYPE_STATION &&
+		    wdev->iftype != NL80211_IFTYPE_P2P_CLIENT))
+		return;
+
+	ether_addr_copy(wdev->u.client.connected_addr, data->ap_mld_addr);
+
+	cfg80211_wdev_release_link_bsses(wdev, ~0);
+
+	for (int link_id = 0; link_id < IEEE80211_MLD_MAX_NUM_LINKS; link_id++) {
+		struct cfg80211_bss *bss = data->links[link_id].bss;
+
+		if (!bss)
+			continue;
+		wdev->links[link_id].client.current_bss = bss_from_pub(bss);
+		if (!WARN_ON(!data->links[link_id].addr))
+			ether_addr_copy(wdev->links[link_id].addr,
+					data->links[link_id].addr);
+		wdev->valid_links |= BIT(link_id);
+	}
+}
+EXPORT_SYMBOL(cfg80211_st_switched);
+
+void cfg80211_st_done(struct net_device *dev)
+{
+	struct wireless_dev *wdev = dev->ieee80211_ptr;
+	struct wiphy *wiphy = wdev->wiphy;
+	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
+
+	lockdep_assert_wiphy(wiphy);
+
+	trace_cfg80211_st_done(dev);
+
+	if (WARN_ON(!wdev->valid_links))
+		return;
+
+	if (WARN_ON(wdev->iftype != NL80211_IFTYPE_STATION &&
+		    wdev->iftype != NL80211_IFTYPE_P2P_CLIENT))
+		return;
+
+	nl80211_st_done(rdev, dev);
+}
+EXPORT_SYMBOL(cfg80211_st_done);
+
+void cfg80211_st_abandoned(struct net_device *dev,
+			   struct cfg80211_bss *links[IEEE80211_MLD_MAX_NUM_LINKS])
+{
+	struct wireless_dev *wdev = dev->ieee80211_ptr;
+	struct wiphy *wiphy = wdev->wiphy;
+
+	lockdep_assert_wiphy(wiphy);
+
+	trace_cfg80211_st_abandoned(dev, links);
+
+	if (WARN_ON(!wdev->valid_links))
+		return;
+
+	if (WARN_ON(wdev->iftype != NL80211_IFTYPE_STATION &&
+		    wdev->iftype != NL80211_IFTYPE_P2P_CLIENT))
+		return;
+
+	/* release the links handed back by the driver */
+	cfg80211_unhold_link_bss_list(wiphy, links);
+}
+EXPORT_SYMBOL(cfg80211_st_abandoned);

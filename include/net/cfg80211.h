@@ -21,6 +21,7 @@
 #include <linux/nl80211.h>
 #include <linux/if_ether.h>
 #include <linux/ieee80211.h>
+#include <linux/refcount.h>
 #include <linux/net.h>
 #include <linux/rfkill.h>
 #include <net/regulatory.h>
@@ -576,7 +577,6 @@ struct ieee80211_sta_s1g_cap {
  * @vht_cap: VHT capabilities in this band
  * @s1g_cap: S1G capabilities in this band
  * @edmg_cap: EDMG capabilities in this band
- * @s1g_cap: S1G capabilities in this band (S1G band only, of course)
  * @n_iftype_data: number of iftype data entries
  * @iftype_data: interface type data entries.  Note that the bits in
  *	@types_mask inside this structure cannot overlap (i.e. only
@@ -901,6 +901,7 @@ struct cfg80211_bitrate_mask {
 		enum nl80211_eht_gi eht_gi;
 		enum nl80211_he_ltf he_ltf;
 		enum nl80211_eht_ltf eht_ltf;
+		bool nonht_dup_6ghz;
 	} control[NUM_NL80211_BANDS];
 };
 
@@ -1410,7 +1411,7 @@ struct cfg80211_mbssid_config {
 /**
  * struct cfg80211_mbssid_elems - Multiple BSSID elements
  *
- * @cnt: Number of elements in array %elems.
+ * @cnt: Number of elements in array @elem.
  *
  * @elem: Array of multiple BSSID element(s) to be added into Beacon frames.
  * @elem.data: Data for multiple BSSID elements.
@@ -1427,7 +1428,7 @@ struct cfg80211_mbssid_elems {
 /**
  * struct cfg80211_rnr_elems - Reduced neighbor report (RNR) elements
  *
- * @cnt: Number of elements in array %elems.
+ * @cnt: Number of elements in array @elem.
  *
  * @elem: Array of RNR element(s) to be added into Beacon frames.
  * @elem.data: Data for RNR elements.
@@ -1667,12 +1668,15 @@ struct cfg80211_ap_settings {
  * @fils_discovery: FILS discovery transmission parameters
  * @unsol_bcast_probe_resp: Unsolicited broadcast probe response parameters
  * @s1g_short_beacon: S1G short beacon data
+ * @he_obss_pd: OBSS Packet Detection settings, applied if @he_obss_pd.enable
+ *	is set
  */
 struct cfg80211_ap_update {
 	struct cfg80211_beacon_data beacon;
 	struct cfg80211_fils_discovery fils_discovery;
 	struct cfg80211_unsol_bcast_probe_resp unsol_bcast_probe_resp;
 	struct cfg80211_s1g_short_beacon s1g_short_beacon;
+	struct ieee80211_he_obss_pd he_obss_pd;
 };
 
 /**
@@ -1821,6 +1825,8 @@ struct sta_txpwr {
  * @s1g_capa: S1G capabilities of station
  * @uhr_capa: UHR capabilities of the station
  * @uhr_capa_len: the length of the UHR capabilities
+ * @cip_cap_set: If CIP capabilities are present, required for CIP stations
+ * @cip_cap: CIP capabilities of station
  */
 struct link_station_parameters {
 	const u8 *mld_mac;
@@ -1842,6 +1848,8 @@ struct link_station_parameters {
 	const struct ieee80211_s1g_cap *s1g_capa;
 	const struct ieee80211_uhr_cap *uhr_capa;
 	u8 uhr_capa_len;
+	bool cip_cap_set;
+	u8 cip_cap;
 };
 
 /**
@@ -2904,7 +2912,7 @@ struct cfg80211_ssid {
  * @scan_start_tsf: scan start time in terms of the TSF of the BSS that the
  *	wireless device that requested the scan is connected to. If this
  *	information is not available, this field is left zero.
- * @tsf_bssid: the BSSID according to which %scan_start_tsf is set.
+ * @tsf_bssid: the BSSID according to which @scan_start_tsf is set.
  * @aborted: set to true if the scan was aborted for any reason,
  *	userspace will be notified of that
  */
@@ -3164,8 +3172,8 @@ enum cfg80211_signal_type {
  *	ktime_get_boottime_ns() is likely appropriate.
  * @parent_tsf: the time at the start of reception of the first octet of the
  *	timestamp field of the frame. The time is the TSF of the BSS specified
- *	by %parent_bssid.
- * @parent_bssid: the BSS according to which %parent_tsf is set. This is set to
+ *	by @parent_bssid.
+ * @parent_bssid: the BSS according to which @parent_tsf is set. This is set to
  *	the BSS that requested the scan in which the beacon/probe was received.
  * @chains: bitmask for filled values in @chain_signal.
  * @chain_signal: per-chain signal strength of last received BSS in dBm.
@@ -3402,6 +3410,8 @@ struct cfg80211_ml_reconf_req {
  *	flag is not set.
  * @ASSOC_REQ_SPP_AMSDU: SPP A-MSDUs will be used on this connection (if any)
  * @ASSOC_REQ_DISABLE_UHR: Disable UHR
+ * @ASSOC_REQ_CIP: Enable Control Integrity Protocol
+ * @ASSOC_REQ_PROTECTED_TWT: Enable protected TWT
  */
 enum cfg80211_assoc_req_flags {
 	ASSOC_REQ_DISABLE_HT			= BIT(0),
@@ -3413,6 +3423,8 @@ enum cfg80211_assoc_req_flags {
 	CONNECT_REQ_MLO_SUPPORT			= BIT(6),
 	ASSOC_REQ_SPP_AMSDU			= BIT(7),
 	ASSOC_REQ_DISABLE_UHR			= BIT(8),
+	ASSOC_REQ_CIP				= BIT(9),
+	ASSOC_REQ_PROTECTED_TWT			= BIT(10),
 };
 
 /**
@@ -3482,6 +3494,52 @@ struct cfg80211_assoc_request {
 	const u8 *ap_mld_addr;
 	s8 link_id;
 	u16 ext_mld_capa_ops;
+};
+
+/**
+ * struct cfg80211_st_prep_request - SMD transition preparation request data
+ *
+ * This structure provides the information needed to prepare an SMD transition
+ * to a new AP MLD within the SMD.
+ *
+ * See the nl80211 documentation for link order and element inheritance.
+ *
+ * @links: Per-link information for the target AP MLD's links; the BSS pointer
+ *	is set for each link that is part of the transition.
+ *	Link BSSes must be passed back in either preparation response
+ *	(for failed links), transition switch callback (after successful
+ *	transition), or to the abandon callback.
+ * @ap_mld_addr: AP MLD address of the target AP MLD within the SMD
+ * @elems: extra elements to include in the UHR link reconfiguration request
+ * @elems_len: length of @elems
+ * @ext_mld_capa_ops: extended MLD capabilities and operations set by
+ *	userspace for the UHR link reconfiguration request
+ */
+struct cfg80211_st_prep_request {
+	struct cfg80211_assoc_link links[IEEE80211_MLD_MAX_NUM_LINKS];
+	const u8 *ap_mld_addr;
+	const u8 *elems;
+	size_t elems_len;
+	u16 ext_mld_capa_ops;
+};
+
+/**
+ * struct cfg80211_st_exec_request - SMD transition execution request data
+ *
+ * This structure provides the information needed to execute a previously
+ * prepared SMD transition.
+ *
+ * @ap_mld_addr: AP MLD address of the target AP MLD within the SMD
+ * @drain_tids: bitmap of TIDs that are requested to be drained during the
+ *	transition
+ * @elems: extra elements to include in the UHR link reconfiguration request
+ * @elems_len: length of @elems
+ */
+struct cfg80211_st_exec_request {
+	const u8 *ap_mld_addr;
+	u8 drain_tids;
+	const u8 *elems;
+	size_t elems_len;
 };
 
 /**
@@ -4009,6 +4067,7 @@ struct cfg80211_update_ft_ies_params {
  * @link_id: for MLO, the link ID to transmit on, -1 if not given; note
  *	that the link ID isn't validated (much), it's in range but the
  *	link might not exist (or be used by the receiver STA)
+ * @no_sta: set if the frame should not be transmitted using an existing STA
  */
 struct cfg80211_mgmt_tx_params {
 	struct ieee80211_channel *chan;
@@ -4021,6 +4080,7 @@ struct cfg80211_mgmt_tx_params {
 	int n_csa_offsets;
 	const u16 *csa_offsets;
 	int link_id;
+	bool no_sta;
 };
 
 /**
@@ -4183,9 +4243,12 @@ struct cfg80211_nan_band_config {
  *	that can take a value from 50-6F-9A-01-00-00 to 50-6F-9A-01-FF-FF.
  * @scan_period: period (in seconds) between NAN scans.
  * @scan_dwell_time: dwell time (in milliseconds) for NAN scans.
- * @discovery_beacon_interval: interval (in TUs) for discovery beacons.
+ * @discovery_beacon_interval: interval (in TUs) for discovery beacons. Must be
+ *	greater than 0 when @instant_comm is true.
  * @enable_dw_notification: flag to enable/disable discovery window
  *	notifications.
+ * @instant_comm: if true, start Instant Communication (IC) as defined in
+ *	Chapter 13 of the Wi-Fi Aware Specification v4.0.
  * @band_cfgs: array of band specific configurations, indexed by
  *	&enum nl80211_band values.
  * @extra_nan_attrs: pointer to additional NAN attributes.
@@ -4201,6 +4264,7 @@ struct cfg80211_nan_conf {
 	u16 scan_dwell_time;
 	u8 discovery_beacon_interval;
 	bool enable_dw_notification;
+	bool instant_comm;
 	struct cfg80211_nan_band_config band_cfgs[NUM_NL80211_BANDS];
 	const u8 *extra_nan_attrs;
 	u16 extra_nan_attrs_len;
@@ -4232,9 +4296,9 @@ struct cfg80211_nan_channel {
  *
  * This struct defines NAN local schedule parameters
  *
- * @schedule: a mapping of time slots to chandef indexes in %nan_channels.
+ * @schedule: a mapping of time slots to chandef indexes in @nan_channels.
  *	An unscheduled slot will be set to %NL80211_NAN_SCHED_NOT_AVAIL_SLOT.
- * @n_channels: number of channel definitions in %nan_channels.
+ * @n_channels: number of channel definitions in @nan_channels.
  * @nan_avail_blob: pointer to NAN Availability attribute blob.
  *	See %NL80211_ATTR_NAN_AVAIL_BLOB for more details.
  * @nan_avail_blob_len: length of the @nan_avail_blob in bytes.
@@ -4254,6 +4318,21 @@ struct cfg80211_nan_local_sched {
 	u16 nan_avail_blob_len;
 	bool deferred;
 	struct cfg80211_nan_channel nan_channels[] __counted_by(n_channels);
+};
+
+/**
+ * struct cfg80211_nan_non_evac_channels - NAN non-evacuable channels
+ *
+ * This struct defines the set of NAN local schedule channels that must not
+ * be evacuated for concurrent operations.
+ *
+ * @n_channels: number of channel definitions in @chandefs.
+ * @chandefs: array of channel definitions that must not be evacuated. Each
+ *	must match a channel of the current local schedule.
+ */
+struct cfg80211_nan_non_evac_channels {
+	u8 n_channels;
+	struct cfg80211_chan_def chandefs[] __counted_by(n_channels);
 };
 
 /**
@@ -4891,6 +4970,12 @@ struct mgmt_frame_regs {
  *	For MLO connection, @link_id will be >= 0 for group key and -1 for
  *	pairwise key, @mac_addr will be peer's MLD address for MLO pairwise key.
  *
+ *	Note: If %WIPHY_FLAG_SMD_TRANSITION_CLIENT is set, the link ID cannot
+ *	be validated by cfg80211, since it only tracks link IDs per interface
+ *	and on SMD Transition other link IDs are valid for new keys for the
+ *	new AP MLD. The driver must validate all link IDs, even not during
+ *	SMD Transition, if it supports it.
+ *
  * @get_key: get information about the key with the given parameters.
  *	@mac_addr will be %NULL when requesting information for a group
  *	key. All pointers given to the @callback function need not be valid
@@ -4920,6 +5005,9 @@ struct mgmt_frame_regs {
  * @start_ap: Start acting in AP mode defined by the parameters.
  * @change_beacon: Change the beacon parameters for an access point mode
  *	interface. This should reject the call when AP mode wasn't started.
+ * @update_beacon: Update the beacon and other templates like @change_beacon,
+ *	but called without the wiphy mutex held. May return -EAGAIN to have
+ *	it fall back to @change_beacon with the wiphy mutex held.
  * @stop_ap: Stop being an AP, including stopping beaconing.
  *
  * @add_station: Add a new station.
@@ -4930,7 +5018,13 @@ struct mgmt_frame_regs {
  *	them, also against the existing state! Drivers must call
  *	cfg80211_check_station_change() to validate the information.
  * @get_station: get station information for the station identified by @mac
+ * @get_station_unlocked: Like @get_station, but called without the wiphy
+ *	mutex. Return -EAGAIN to get @get_station called with the wiphy mutex
+ *	held instead.
  * @dump_station: dump station callback -- resume dump at index @idx
+ * @dump_station_unlocked: Like @dump_station, but called without the wiphy
+ *	mutex. Return -EAGAIN to get @dump_station called with the wiphy mutex
+ *	held instead.
  *
  * @add_mpath: add a fixed mesh path
  * @del_mpath: delete a given mesh path
@@ -5054,6 +5148,13 @@ struct mgmt_frame_regs {
  *	This allows the operation to be terminated prior to timeout based on
  *	the duration value.
  * @mgmt_tx: Transmit a management frame.
+ * @mgmt_tx_unlocked: Like @mgmt_tx, but called without the wiphy mutex,
+ *	currently limited to AP/GO/NAN. The driver may -EAGAIN to get
+ *	@mgmt_tx with the wiphy mutex held for the same operation,
+ *	although if the device is removed concurrently that might not
+ *	happen and userspace sees -ENODEV.
+ *	Note this cannot acquire the wiphy mutex or RTNL, that would
+ *	deadlock against unregistering the wdev.
  * @mgmt_tx_cancel_wait: Cancel the wait time from transmitting a management
  *	frame on another channel
  *
@@ -5109,7 +5210,10 @@ struct mgmt_frame_regs {
  *
  * @probe_peer: probe a connected peer (AP: STA MAC required; STA: no MAC),
  *	must use the @cookie as provided which is later passed to
- *	cfg80211_probe_status().
+ *	cfg80211_probe_status(). Called without the wiphy mutex, so the
+ *	interface type may have changed/be changing and the MAC may be
+ *	%NULL even in AP mode (if runtime type changes are supported),
+ *	drivers must check for that.
  *
  * @set_noack_map: Set the NoAck Map for the TIDs.
  *
@@ -5204,6 +5308,12 @@ struct mgmt_frame_regs {
  *	schedule, the full new schedule is provided - partial updates are not
  *	supported, and the new schedule completely replaces the previous one.
  *
+ * @nan_set_non_evac_channels: set the list of local schedule channels that
+ *	must not be evacuated for concurrent operations. The provided list
+ *	replaces the previous set; channels of the current schedule that are
+ *	not included become evacuable again. All provided channels are
+ *	guaranteed by cfg80211 to belong to the current local schedule.
+ *
  * @set_multicast_to_unicast: configure multicast to unicast conversion for BSS
  *
  * @get_txq_stats: Get TXQ stats for interface or phy. If wdev is %NULL, this
@@ -5222,6 +5332,7 @@ struct mgmt_frame_regs {
  * @tx_control_port: TX a control port frame (EAPoL).  The noencrypt parameter
  *	tells the driver that the frame should not be encrypted. A @cookie
  *	value of 0 means the caller does not want TX status reporting.
+ *	Called without the wiphy mutex.
  *
  * @get_ftm_responder_stats: Retrieve FTM responder statistics, if available.
  *	Statistics should be cumulative, currently no way to reset is provided.
@@ -5276,6 +5387,13 @@ struct mgmt_frame_regs {
  *
  * @start_pd: Start the PD interface.
  * @stop_pd: Stop the PD interface.
+ *
+ * @prepare_st: Prepare an SMD transition to the given AP MLD and
+ *	parameters, drivers should return -EBUSY if no more preparations can
+ *	be made, and -EALREADY if the requested AP MLD is already prepared
+ * @execute_st: Execute a previously prepared SMD transition
+ * @abandon_st: Abandon a prepared SMD transition to the given AP MLD.
+ *	If @local_only is true don't send the ST abandon action frame.
  */
 struct cfg80211_ops {
 	int	(*suspend)(struct wiphy *wiphy, struct cfg80211_wowlan *wow);
@@ -5302,14 +5420,17 @@ struct cfg80211_ops {
 				 unsigned int link_id);
 
 	int	(*add_key)(struct wiphy *wiphy, struct wireless_dev *wdev,
-			   int link_id, u8 key_index, bool pairwise,
+			   int link_id, u8 key_index,
+			   enum nl80211_key_type type,
 			   const u8 *mac_addr, struct key_params *params);
 	int	(*get_key)(struct wiphy *wiphy, struct wireless_dev *wdev,
-			   int link_id, u8 key_index, bool pairwise,
+			   int link_id, u8 key_index,
+			   enum nl80211_key_type type,
 			   const u8 *mac_addr, void *cookie,
 			   void (*callback)(void *cookie, struct key_params*));
 	int	(*del_key)(struct wiphy *wiphy, struct wireless_dev *wdev,
-			   int link_id, u8 key_index, bool pairwise,
+			   int link_id, u8 key_index,
+			   enum nl80211_key_type type,
 			   const u8 *mac_addr);
 	int	(*set_default_key)(struct wiphy *wiphy,
 				   struct net_device *netdev, int link_id,
@@ -5326,6 +5447,8 @@ struct cfg80211_ops {
 			    struct cfg80211_ap_settings *settings);
 	int	(*change_beacon)(struct wiphy *wiphy, struct net_device *dev,
 				 struct cfg80211_ap_update *info);
+	int	(*update_beacon)(struct wiphy *wiphy, struct net_device *dev,
+				 struct cfg80211_ap_update *info);
 	int	(*stop_ap)(struct wiphy *wiphy, struct net_device *dev,
 			   unsigned int link_id);
 
@@ -5340,8 +5463,16 @@ struct cfg80211_ops {
 				  struct station_parameters *params);
 	int	(*get_station)(struct wiphy *wiphy, struct wireless_dev *wdev,
 			       const u8 *mac, struct station_info *sinfo);
+	int	(*get_station_unlocked)(struct wiphy *wiphy,
+					struct wireless_dev *wdev,
+					const u8 *mac,
+					struct station_info *sinfo);
 	int	(*dump_station)(struct wiphy *wiphy, struct wireless_dev *wdev,
 				int idx, u8 *mac, struct station_info *sinfo);
+	int	(*dump_station_unlocked)(struct wiphy *wiphy,
+					 struct wireless_dev *wdev,
+					 int idx, u8 *mac,
+					 struct station_info *sinfo);
 
 	int	(*add_mpath)(struct wiphy *wiphy, struct net_device *dev,
 			       const u8 *dst, const u8 *next_hop);
@@ -5466,6 +5597,10 @@ struct cfg80211_ops {
 	int	(*mgmt_tx)(struct wiphy *wiphy, struct wireless_dev *wdev,
 			   struct cfg80211_mgmt_tx_params *params,
 			   u64 cookie);
+	int	(*mgmt_tx_unlocked)(struct wiphy *wiphy,
+				    struct wireless_dev *wdev,
+				    struct cfg80211_mgmt_tx_params *params,
+				    u64 cookie);
 	int	(*mgmt_tx_cancel_wait)(struct wiphy *wiphy,
 				       struct wireless_dev *wdev,
 				       u64 cookie);
@@ -5590,6 +5725,9 @@ struct cfg80211_ops {
 	int	(*nan_set_peer_sched)(struct wiphy *wiphy,
 				      struct wireless_dev *wdev,
 				      struct cfg80211_nan_peer_sched *sched);
+	int	(*nan_set_non_evac_channels)(struct wiphy *wiphy,
+					     struct wireless_dev *wdev,
+					     struct cfg80211_nan_non_evac_channels *channels);
 	int	(*set_multicast_to_unicast)(struct wiphy *wiphy,
 					    struct net_device *dev,
 					    const bool enabled);
@@ -5654,6 +5792,12 @@ struct cfg80211_ops {
 			    bool val);
 	int	(*start_pd)(struct wiphy *wiphy, struct wireless_dev *wdev);
 	void	(*stop_pd)(struct wiphy *wiphy, struct wireless_dev *wdev);
+	int	(*prepare_st)(struct wiphy *wiphy, struct net_device *dev,
+			      struct cfg80211_st_prep_request *req);
+	int	(*execute_st)(struct wiphy *wiphy, struct net_device *dev,
+			      struct cfg80211_st_exec_request *req);
+	int	(*abandon_st)(struct wiphy *wiphy, struct net_device *dev,
+			      const u8 *ap_mld_addr, bool local_only);
 };
 
 /*
@@ -5713,6 +5857,12 @@ struct cfg80211_ops {
  *	set this flag to update channels on beacon hints.
  * @WIPHY_FLAG_SUPPORTS_NSTR_NONPRIMARY: support connection to non-primary link
  *	of an NSTR mobile AP MLD.
+ * @WIPHY_FLAG_CLIENT_AP_STA_GTK: Handle C/B/I/GTK installation on a STA (AP
+ *	STA) basis for station and P2P client interfaces.
+ *	(Note that if userspace doesn't give the MAC address, the AP's address
+ *	is substituted to allow for older userspace versions.)
+ * @WIPHY_FLAG_SMD_TRANSITION_CLIENT: Device supports SMD transition as client,
+ *	setting this requires the required ops to be assigned
  */
 enum wiphy_flags {
 	WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK		= BIT(0),
@@ -5724,7 +5874,7 @@ enum wiphy_flags {
 	WIPHY_FLAG_4ADDR_STATION		= BIT(6),
 	WIPHY_FLAG_CONTROL_PORT_PROTOCOL	= BIT(7),
 	WIPHY_FLAG_IBSS_RSN			= BIT(8),
-	/* reuse bit 9 */
+	WIPHY_FLAG_CLIENT_AP_STA_GTK		= BIT(9),
 	WIPHY_FLAG_MESH_AUTH			= BIT(10),
 	WIPHY_FLAG_SUPPORTS_EXT_KCK_32          = BIT(11),
 	WIPHY_FLAG_SUPPORTS_NSTR_NONPRIMARY	= BIT(12),
@@ -5740,6 +5890,7 @@ enum wiphy_flags {
 	WIPHY_FLAG_HAS_CHANNEL_SWITCH		= BIT(23),
 	WIPHY_FLAG_NOTIFY_REGDOM_BY_DRIVER	= BIT(24),
 	WIPHY_FLAG_CHANNEL_CHANGE_ON_BEACON     = BIT(25),
+	WIPHY_FLAG_SMD_TRANSITION_CLIENT	= BIT(26),
 };
 
 /**
@@ -6043,6 +6194,8 @@ struct wiphy_vendor_command {
  * @eml_capabilities: EML capabilities (for MLO)
  * @mld_capa_and_ops: MLD capabilities and operations (for MLO)
  * @ext_mld_capa_and_ops: Extended MLD capabilities and operations (for MLO)
+ * @cip_supported: CIP is supported and the capabilities are valid
+ * @cip_capabilities: CIP Capabilities element containing the MIC padding delay
  */
 struct wiphy_iftype_ext_capab {
 	enum nl80211_iftype iftype;
@@ -6052,6 +6205,8 @@ struct wiphy_iftype_ext_capab {
 	u16 eml_capabilities;
 	u16 mld_capa_and_ops;
 	u16 ext_mld_capa_and_ops;
+	bool cip_supported;
+	u8 cip_capabilities;
 };
 
 /**
@@ -6266,10 +6421,13 @@ struct wiphy_radio {
  * @WIPHY_NAN_FLAGS_CONFIGURABLE_SYNC: Device supports NAN configurable
  *     synchronization.
  * @WIPHY_NAN_FLAGS_USERSPACE_DE: Device doesn't support DE offload.
+ * @WIPHY_NAN_FLAGS_INSTANT_COMM: Device can switch to Instant Communication
+ *     (IC) mode. Can only be set along with %WIPHY_NAN_FLAGS_CONFIGURABLE_SYNC.
  */
 enum wiphy_nan_flags {
 	WIPHY_NAN_FLAGS_CONFIGURABLE_SYNC = BIT(0),
 	WIPHY_NAN_FLAGS_USERSPACE_DE   = BIT(1),
+	WIPHY_NAN_FLAGS_INSTANT_COMM = BIT(2),
 };
 
 /**
@@ -6314,7 +6472,8 @@ struct wiphy_nan_capa {
  * @mtx: mutex for the data (structures) of this device
  * @reg_notifier: the driver's regulatory notification callback,
  *	note that if your driver uses wiphy_apply_custom_regulatory()
- *	the reg_notifier's request can be passed as NULL
+ *	the reg_notifier's request can be passed as NULL.
+ *	This is called under wiphy mutex.
  * @regd: the driver's regulatory domain, if one was requested via
  *	the regulatory_hint() API. This can be used by the driver
  *	on the reg_notifier() if it chooses to ignore future
@@ -7131,6 +7290,66 @@ void wiphy_hrtimer_work_flush(struct wiphy *wiphy,
 bool wiphy_hrtimer_work_pending(struct wiphy *wiphy,
 				struct wiphy_hrtimer_work *hrwork);
 
+struct wiphy_rcu_work {
+	struct wiphy_work work;
+	struct list_head rcu_entry;
+	struct rcu_gp_seq rcu_state;
+};
+
+static inline void wiphy_rcu_work_init(struct wiphy_rcu_work *rwork,
+				       wiphy_work_func_t func)
+{
+	INIT_LIST_HEAD(&rwork->rcu_entry);
+	wiphy_work_init(&rwork->work, func);
+}
+
+/**
+ * wiphy_rcu_work_queue - queue work for the wiphy after an RCU grace period
+ * @wiphy: the wiphy to queue for
+ * @rwork: the RCU worker
+ *
+ * Queue the work to run (with the wiphy mutex held, see wiphy_work_queue())
+ * after a full RCU grace period has elapsed since this call. If the work is
+ * already pending do nothing. If a new grace period were needed, the caller
+ * has to handle that, e.g. by calling wiphy_rcu_work_cancel() first.
+ *
+ * This can be used to split operations that would need to synchronize_rcu()
+ * with the wiphy mutex held, but of course state may disappear without the
+ * mutex held.
+ *
+ * Can be called from any context.
+ *
+ * Return: %true if the work was queued, %false if it was already pending,
+ *	in which case it may run before a grace period relative to this call
+ *	has elapsed
+ */
+bool wiphy_rcu_work_queue(struct wiphy *wiphy, struct wiphy_rcu_work *rwork);
+
+/**
+ * wiphy_rcu_work_cancel - cancel previously queued RCU work
+ * @wiphy: the wiphy, for debug purposes
+ * @rwork: the RCU work to cancel
+ *
+ * Cancel the work *without* waiting for it or for an RCU grace period.
+ *
+ * Must be called with the wiphy mutex held.
+ */
+void wiphy_rcu_work_cancel(struct wiphy *wiphy, struct wiphy_rcu_work *rwork);
+
+/**
+ * wiphy_rcu_work_flush - run RCU work now if pending
+ * @wiphy: the wiphy
+ * @rwork: the RCU work to flush
+ *
+ * If the work is pending, wait for the RCU grace period it's waiting for
+ * (if it hasn't elapsed yet) and then run it immediately.
+ *
+ * Note: unlike wiphy_work_flush() this only runs the single work.
+ *
+ * Must be called with the wiphy mutex held.
+ */
+void wiphy_rcu_work_flush(struct wiphy *wiphy, struct wiphy_rcu_work *rwork);
+
 /**
  * enum ieee80211_ap_reg_power - regulatory power for an Access Point
  *
@@ -7172,6 +7391,9 @@ enum ieee80211_ap_reg_power {
  * @netdev: (private) Used to reference back to the netdev, may be %NULL
  * @identifier: (private) Identifier used in nl80211 to identify this
  *	wireless device if it has no netdev
+ * @refcnt: (private) references held by nl80211 if there's no netdev,
+ *	to ensure cfg80211_unregister_wdev() cannot return while
+ *	unlocked ops are running
  * @u: union containing data specific to @iftype
  * @connected: indicates if connected or not (STA mode)
  * @wext: (private) Used by the internal wireless extensions compat code
@@ -7194,8 +7416,9 @@ enum ieee80211_ap_reg_power {
  * @mgmt_registrations_need_update: mgmt registrations were updated,
  *	need to propagate the update to the driver
  * @address: The address for this device, valid only if @netdev is %NULL
- * @is_running: true if this is a non-netdev device that has been started, e.g.
- *	the P2P Device.
+ * @is_running: true if the device has been started, e.g. the P2P Device;
+ *	for netdevs, tracked under the wiphy mutex from NETDEV_UP until
+ *	NETDEV_GOING_DOWN
  * @ps: powersave mode is enabled
  * @ps_timeout: dynamic powersave timeout
  * @unexpected_nlportid: (private) netlink port ID of application
@@ -7236,6 +7459,7 @@ struct wireless_dev {
 	struct net_device *netdev;
 
 	u32 identifier;
+	refcount_t refcnt;
 
 	struct list_head mgmt_registrations;
 	u8 mgmt_registrations_need_update:1;
@@ -7296,6 +7520,7 @@ struct wireless_dev {
 			u8 connected_addr[ETH_ALEN] __aligned(2);
 			u8 ssid[IEEE80211_MAX_SSID_LEN];
 			u8 ssid_len;
+			bool wep_used;
 		} client;
 		struct {
 			int beacon_interval;
@@ -7332,6 +7557,8 @@ struct wireless_dev {
 		union {
 			struct {
 				unsigned int beacon_interval;
+				enum ieee80211_ap_reg_power reg_power;
+				enum ieee80211_ap_reg_power csa_reg_power;
 				struct cfg80211_chan_def chandef;
 			} ap;
 			struct {
@@ -7357,8 +7584,6 @@ static inline const u8 *wdev_address(struct wireless_dev *wdev)
 
 static inline bool wdev_running(struct wireless_dev *wdev)
 {
-	if (wdev->netdev)
-		return netif_running(wdev->netdev);
 	return wdev->is_running;
 }
 
@@ -7817,7 +8042,8 @@ unsigned int cfg80211_classify8021d(struct sk_buff *skb,
  * byte array to match.
  */
 const struct element *
-cfg80211_find_elem_match(u8 eid, const u8 *ies, unsigned int len,
+cfg80211_find_elem_match(enum ieee80211_eid eid,
+			 const u8 *ies, unsigned int len,
 			 const u8 *match, unsigned int match_len,
 			 unsigned int match_offset);
 
@@ -7846,7 +8072,7 @@ cfg80211_find_elem_match(u8 eid, const u8 *ies, unsigned int len,
  * byte array to match.
  */
 static inline const u8 *
-cfg80211_find_ie_match(u8 eid, const u8 *ies, unsigned int len,
+cfg80211_find_ie_match(enum ieee80211_eid eid, const u8 *ies, unsigned int len,
 		       const u8 *match, unsigned int match_len,
 		       unsigned int match_offset)
 {
@@ -7879,7 +8105,7 @@ cfg80211_find_ie_match(u8 eid, const u8 *ies, unsigned int len,
  * having to fit into the given data.
  */
 static inline const struct element *
-cfg80211_find_elem(u8 eid, const u8 *ies, int len)
+cfg80211_find_elem(enum ieee80211_eid eid, const u8 *ies, int len)
 {
 	return cfg80211_find_elem_match(eid, ies, len, NULL, 0, 0);
 }
@@ -7899,7 +8125,8 @@ cfg80211_find_elem(u8 eid, const u8 *ies, int len)
  * Note: There are no checks on the element length other than
  * having to fit into the given data.
  */
-static inline const u8 *cfg80211_find_ie(u8 eid, const u8 *ies, int len)
+static inline const u8 *cfg80211_find_ie(enum ieee80211_eid eid,
+					 const u8 *ies, int len)
 {
 	return cfg80211_find_ie_match(eid, ies, len, NULL, 0, 0);
 }
@@ -7920,10 +8147,13 @@ static inline const u8 *cfg80211_find_ie(u8 eid, const u8 *ies, int len)
  * having to fit into the given data.
  */
 static inline const struct element *
-cfg80211_find_ext_elem(u8 ext_eid, const u8 *ies, int len)
+cfg80211_find_ext_elem(enum ieee80211_eid_ext ext_eid,
+		       const u8 *ies, int len)
 {
+	u8 _ext_eid = ext_eid;
+
 	return cfg80211_find_elem_match(WLAN_EID_EXTENSION, ies, len,
-					&ext_eid, 1, 0);
+					&_ext_eid, 1, 0);
 }
 
 /**
@@ -8106,9 +8336,9 @@ int regulatory_set_wiphy_regd(struct wiphy *wiphy,
  * @wiphy: the wireless device we want to process the regulatory domain on
  * @rd: the regulatory domain information to use for this wiphy
  *
- * This functions requires the RTNL and the wiphy mutex to be held and
- * applies the new regdomain synchronously to this wiphy. For more details
- * see regulatory_set_wiphy_regd().
+ * This functions requires the wiphy mutex to be held and applies the new
+ * regdomain synchronously to this wiphy. For more details see
+ * regulatory_set_wiphy_regd().
  *
  * Return: 0 on success. -EINVAL, -EPERM
  */
@@ -8142,6 +8372,8 @@ void wiphy_apply_custom_regulatory(struct wiphy *wiphy,
  * a given wireless device. If the device has a specific regulatory domain
  * it wants to follow we respect that unless a country IE has been received
  * and processed already.
+ *
+ * Must be called within an RCU read-side critical section.
  *
  * Return: A valid pointer, or, when an error occurs, for example if no rule
  * can be found, the return value is encoded using ERR_PTR(). Use IS_ERR() to
@@ -8181,19 +8413,19 @@ bool regulatory_pre_cac_allowed(struct wiphy *wiphy);
  */
 
 /**
- * reg_query_regdb_wmm -  Query internal regulatory db for wmm rule
- * Regulatory self-managed driver can use it to proactively
- *
+ * reg_query_regdb_wmm -  Query internal regulatory db for WMM rules
  * @alpha2: the ISO/IEC 3166 alpha2 wmm rule to be queried.
  * @freq: the frequency (in MHz) to be queried.
- * @rule: pointer to store the wmm rule from the regulatory db.
+ * @rule: pointer to store the WMM rule from the regulatory db.
  *
- * Self-managed wireless drivers can use this function to  query
+ * Self-managed wireless drivers can use this function to query
  * the internal regulatory database to check whether the given
- * ISO/IEC 3166 alpha2 country and freq have wmm rule limitations.
+ * ISO/IEC 3166 alpha2 country and freq have WMM rule limitations.
  *
  * Drivers should check the return value, its possible you can get
  * an -ENODATA.
+ *
+ * This uses RCU internally so can be called in just about any context.
  *
  * Return: 0 on success. -ENODATA.
  */
@@ -8210,6 +8442,10 @@ int reg_query_regdb_wmm(char *alpha2, int freq,
  *
  * @request: the corresponding scan request
  * @info: information about the completed scan
+ *
+ * After calling this, the driver must no longer use the request, except
+ * that readers within an RCU read-side critical section that started
+ * before this call may still access it.
  */
 void cfg80211_scan_done(struct cfg80211_scan_request *request,
 			struct cfg80211_scan_info *info);
@@ -9501,6 +9737,7 @@ void cfg80211_conn_failed(struct net_device *dev, const u8 *mac_addr,
  * @flags: flags, as defined in &enum nl80211_rxmgmt_flags
  * @rx_tstamp: Hardware timestamp of frame RX in nanoseconds
  * @ack_tstamp: Hardware timestamp of ack TX in nanoseconds
+ * @no_sta: set if no station is known for the frame (relevant for MLD)
  */
 struct cfg80211_rx_info {
 	int freq;
@@ -9512,6 +9749,7 @@ struct cfg80211_rx_info {
 	u32 flags;
 	u64 rx_tstamp;
 	u64 ack_tstamp;
+	bool no_sta;
 };
 
 /**
@@ -9752,6 +9990,7 @@ void cfg80211_cqm_beacon_loss_notify(struct net_device *dev, gfp_t gfp);
  * @gfp: context flags
  *
  * This function is called when a radar is detected on the current chanenl.
+ * Must be called with the wiphy mutex held.
  */
 void __cfg80211_radar_event(struct wiphy *wiphy,
 			    struct cfg80211_chan_def *chandef,
@@ -9797,7 +10036,7 @@ void cfg80211_sta_opmode_change_notify(struct net_device *dev, const u8 *mac,
  *
  * This function is called when a Channel availability check (CAC) is finished
  * or aborted. This must be called to notify the completion of a CAC process,
- * also by full-MAC drivers.
+ * also by full-MAC drivers. Must be called with the wiphy mutex held.
  */
 void cfg80211_cac_event(struct net_device *netdev,
 			const struct cfg80211_chan_def *chandef,
@@ -10108,6 +10347,9 @@ u32 cfg80211_calculate_bitrate(struct rate_info *rate);
  * by calling the del_virtual_intf() callback. The function must also be called
  * when the driver wishes to unregister the wdev, e.g. when the hardware device
  * is unbound from the driver.
+ *
+ * Note that unlocked operations can run concurrently until this returns, so be
+ * careful about ordering.
  *
  * Context: Requires the RTNL and wiphy mutex to be held.
  */
@@ -10804,6 +11046,173 @@ struct cfg80211_mlo_reconf_done_data {
  */
 void cfg80211_mlo_reconf_add_done(struct net_device *dev,
 				  struct cfg80211_mlo_reconf_done_data *data);
+
+/**
+ * struct cfg80211_st_preparation_resp_data - SMD transition preparation response data
+ *
+ * @ap_mld_addr: the target AP MLD address the transition was prepared for
+ * @req_elems: the UHR link reconfiguration request frame's elements
+ * @req_elems_len: length of @req_elems
+ * @buf: the UHR link reconfiguration response frame (header + body), or %NULL
+ *	if no response was received (timeout)
+ * @len: length of @buf
+ * @links: for each rejected link (or all for timeout), the BSS that was
+ *	previously passed to the prepare_st() operation; ownership of the
+ *	reference and hold is handed back to cfg80211. Links that were
+ *	accepted must not be set here and remain owned by the driver until
+ *	the transition is completed or abandoned.
+ */
+struct cfg80211_st_preparation_resp_data {
+	const u8 *ap_mld_addr;
+	const u8 *req_elems;
+	size_t req_elems_len;
+	const u8 *buf;
+	size_t len;
+	struct cfg80211_bss *links[IEEE80211_MLD_MAX_NUM_LINKS];
+};
+
+/**
+ * cfg80211_rx_st_preparation_response - notify SMD transition preparation result
+ * @dev: network device
+ * @data: the preparation response data, see &struct cfg80211_st_preparation_resp_data
+ *
+ * Inform userspace about the result of an SMD transition preparation that was
+ * previously requested via the prepare_st() operation. The wiphy mutex must be
+ * held.
+ */
+void cfg80211_rx_st_preparation_response(struct net_device *dev,
+					 struct cfg80211_st_preparation_resp_data *data);
+
+/**
+ * struct cfg80211_st_execution_resp_data - SMD transition execution response data
+ * @ap_mld_addr: the target AP MLD address the transition was executed for
+ * @buf: the response frame (header + body), or %NULL if no response was
+ *	received (timeout)
+ * @len: length of @buf
+ * @links: per-link information for accepted links,
+ *	both bssid/local_addr must be set for accepted links,
+ *	neither for not accepted links
+ * @links.bssid: the BSSID for the link
+ * @links.local_addr: the local address for the link
+ */
+struct cfg80211_st_execution_resp_data {
+	const u8 *ap_mld_addr;
+	const u8 *buf;
+	size_t len;
+	struct {
+		const u8 *bssid;
+		const u8 *local_addr;
+	} links[IEEE80211_MLD_MAX_NUM_LINKS];
+};
+
+/**
+ * cfg80211_rx_st_execution_response - notify SMD transition execution result
+ * @dev: network device
+ * @data: the execution response data, see &struct cfg80211_st_execution_resp_data
+ *
+ * Inform userspace about the result of an SMD transition execution that was
+ * previously requested via the execute_st() operation. The wiphy mutex must
+ * be held.
+ */
+void cfg80211_rx_st_execution_response(struct net_device *dev,
+				       struct cfg80211_st_execution_resp_data *data);
+
+/**
+ * struct cfg80211_st_switched_data - SMD transition switch data
+ * @ap_mld_addr: the AP MLD address connected to now
+ * @links: per-link information for the links of the target AP MLD; both
+ *	bss/addr must be set for the links that are valid after the transition,
+ *	neither for the others
+ * @links.bss: the BSS the station is connected to on this link after the
+ *	transition; cfg80211 installs it as the link's current BSS and takes
+ *	over ownership of the reference and hold that was previously passed to
+ *	the prepare_st() operation
+ * @links.addr: the local address used on this link after the transition
+ */
+struct cfg80211_st_switched_data {
+	const u8 *ap_mld_addr;
+	struct {
+		struct cfg80211_bss *bss;
+		const u8 *addr;
+	} links[IEEE80211_MLD_MAX_NUM_LINKS];
+};
+
+/**
+ * cfg80211_st_switched - indicate that the AP MLD is switched
+ * @dev: network device
+ * @data: the transition switch data, see &struct cfg80211_st_switched_data
+ *
+ * Inform cfg80211 that a previously started SMD Transition switched over to
+ * the target AP MLD, i.e. update the AP MLD address, the per-link BSSes and
+ * the local link addresses. For each link, the given BSS becomes the link's
+ * current BSS, replacing (and releasing) the previous one.
+ *
+ * This is separate from cfg80211_st_done() because for execution with the
+ * target AP MLD, this is done before sending the execution request frame,
+ * which might still fail (and disconnect), but then the switch was already
+ * done and the target AP MLD's link BSSes must be released etc.
+ *
+ * The wiphy mutex must be held.
+ *
+ * After this, cfg80211_st_done() must be called to notify userspace, unless
+ * the transition still failed and the client disconnects.
+ */
+void cfg80211_st_switched(struct net_device *dev,
+			  struct cfg80211_st_switched_data *data);
+
+/**
+ * cfg80211_st_done - notify that an SMD transition took place
+ * @dev: network device
+ *
+ * Inform userspace that a previously executed SMD transition has completed,
+ * using the data that cfg80211_st_switched() previously stored.
+ *
+ * The wiphy mutex must be held.
+ */
+void cfg80211_st_done(struct net_device *dev);
+
+/**
+ * cfg80211_st_abandoned - notify that an SMD transition was abandoned
+ * @dev: network device
+ * @links: for each link, the BSS that was previously passed to the
+ *	prepare_st() operation and is now released; ownership of the
+ *	reference and hold is handed back to cfg80211.
+ *
+ * Inform cfg80211 that a previously prepared SMD transition was abandoned and
+ * will not take place. The given BSSes are released.
+ *
+ * This must be called for any prepared but unused SMD Transition, e.g. on
+ * execution of another, disconnect, and also during the abandon_st() method,
+ * as cfg80211 doesn't track active prepared SMD Transitions.
+ *
+ * It should only be called after cfg80211_rx_st_preparation_response() was
+ * already called, if the preparation was successful but never executed.
+ *
+ * It can also be called for only some of the links, if they're no longer
+ * part of the prepared SMD transition, e.g. if the target AP MLD removed
+ * the corresponding affiliated APs.
+ *
+ * The wiphy mutex must be held.
+ */
+void cfg80211_st_abandoned(struct net_device *dev,
+			   struct cfg80211_bss *links[IEEE80211_MLD_MAX_NUM_LINKS]);
+
+/**
+ * cfg80211_st_update_bss_channel - update the channel of a prepared ST link
+ * @dev: network device
+ * @bss: the BSS of a link of a prepared SMD transition, as previously passed
+ *	to the prepare_st() operation
+ * @chan: the new channel of the BSS
+ *
+ * If the AP of a link of a prepared SMD transition switched channel, update
+ * the channel of the BSS entry accordingly before the SMD transition is
+ * executed.
+ *
+ * The wiphy mutex must be held.
+ */
+void cfg80211_st_update_bss_channel(struct net_device *dev,
+				    struct cfg80211_bss *bss,
+				    struct ieee80211_channel *chan);
 
 /**
  * cfg80211_schedule_channels_check - schedule regulatory check if needed

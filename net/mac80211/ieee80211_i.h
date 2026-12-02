@@ -52,7 +52,18 @@ struct ieee80211_mesh_fast_tx;
 
 /* Required encryption head and tailroom */
 #define IEEE80211_ENCRYPT_HEADROOM 8
-#define IEEE80211_ENCRYPT_TAILROOM 18
+#define IEEE80211_ENCRYPT_TAILROOM 26 /* current max: GMAC/CMAC-256 MME */
+
+/* tailroom accounting can race with TX, expand if needed */
+static inline int ieee80211_crypto_tx_tailroom(struct sk_buff *skb, int tail)
+{
+	int tail_need = tail - skb_tailroom(skb);
+
+	if (!tail || likely(tail_need <= 0 && !skb_cloned(skb)))
+		return 0;
+
+	return pskb_expand_head(skb, 0, max(tail_need, 0), GFP_ATOMIC);
+}
 
 /* power level hasn't been configured (or set to automatic) */
 #define IEEE80211_UNSET_POWER_LEVEL	INT_MIN
@@ -190,6 +201,15 @@ struct ieee80211_tx_data {
 
 	unsigned int flags;
 };
+
+static inline bool ieee80211_is_tx_data(struct sk_buff *skb)
+{
+	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+	struct ieee80211_hdr *hdr = (void *)skb->data;
+
+	return info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP ||
+	       ieee80211_is_data(hdr->frame_control);
+}
 
 /**
  * enum ieee80211_packet_rx_flags - packet RX flags
@@ -477,6 +497,8 @@ struct ieee80211_mgd_assoc_data {
 	bool comeback; /* whether the AP has requested association comeback */
 	bool s1g;
 	bool spp_amsdu;
+	bool cip;
+	bool protected_twt;
 
 	s8 assoc_link_id;
 
@@ -485,6 +507,10 @@ struct ieee80211_mgd_assoc_data {
 	u8 fils_nonces[2 * FILS_NONCE_LEN];
 	u8 fils_kek[FILS_MAX_KEK_LEN];
 	size_t fils_kek_len;
+
+	/* separately allocated, needs to be freed */
+	u8 *req_elems;
+	size_t req_elems_len;
 
 	size_t ie_len;
 	u8 *ie_pos; /* used to fill ie[] with link[].elems */
@@ -609,12 +635,6 @@ struct ieee80211_if_managed {
 	 */
 	struct wiphy_delayed_work tx_tspec_wk;
 
-	/* Information elements from the last transmitted (Re)Association
-	 * Request frame.
-	 */
-	u8 *assoc_req_ies;
-	size_t assoc_req_ies_len;
-
 	struct wiphy_hrtimer_work ml_reconf_work;
 	u16 removed_links;
 
@@ -682,6 +702,7 @@ struct ieee80211_if_ibss {
 
 	spinlock_t incomplete_lock;
 	struct list_head incomplete_stations;
+	atomic_t incomplete_sta_count;
 
 	enum {
 		IEEE80211_IBSS_MLME_SEARCH,
@@ -696,6 +717,7 @@ struct ieee80211_if_ibss {
  * @wrkq_flags: OCB deferred task action
  * @incomplete_lock: delayed STA insertion lock
  * @incomplete_stations: list of STAs waiting for delayed insertion
+ * @incomplete_sta_count: pending entries and reserved allocations
  * @joined: indication if the interface is connected to an OCB network
  */
 struct ieee80211_if_ocb {
@@ -704,6 +726,7 @@ struct ieee80211_if_ocb {
 
 	spinlock_t incomplete_lock;
 	struct list_head incomplete_stations;
+	atomic_t incomplete_sta_count;
 
 	bool joined;
 };
@@ -1083,6 +1106,16 @@ struct ieee80211_link_data_managed {
 
 	int wmm_last_param_set;
 	int mu_edca_last_param_set;
+
+	struct {
+		struct wiphy_hrtimer_work work;
+		/* bitfields using BIT(IEEE80211_UHR_PARAM_UPDATE_MODE_ID_*) */
+		u8 disabling, updating;
+		/* DBE was already enabled when this update was noticed */
+		bool dbe_was_enabled;
+
+		struct ieee80211_uhr_npca_info npca;
+	} uhr_param_upd;
 };
 
 struct ieee80211_link_data_ap {
@@ -1091,6 +1124,8 @@ struct ieee80211_link_data_ap {
 	struct fils_discovery_data __rcu *fils_discovery;
 	struct unsol_bcast_probe_resp_data __rcu *unsol_bcast_probe_resp;
 	struct s1g_short_beacon_data __rcu *s1g_short_beacon;
+
+	bool bss_update_in_progress;
 
 	/* to be used after channel switch. */
 	struct cfg80211_beacon_data *next_beacon;
@@ -1101,9 +1136,10 @@ struct ieee80211_link_data {
 	unsigned int link_id;
 
 	/* multicast keys only */
-	struct ieee80211_key __rcu *gtk[NUM_DEFAULT_KEYS +
-					NUM_DEFAULT_MGMT_KEYS +
-					NUM_DEFAULT_BEACON_KEYS];
+	struct ieee80211_key __rcu *tx_gtk[NUM_DEFAULT_KEYS +
+					   NUM_DEFAULT_MGMT_KEYS +
+					   NUM_DEFAULT_BEACON_KEYS];
+	struct ieee80211_key __rcu *tx_cigtk[NUM_CTRL_KEYS];
 	struct ieee80211_key __rcu *default_multicast_key;
 	struct ieee80211_key __rcu *default_mgmt_key;
 	struct ieee80211_key __rcu *default_beacon_key;
@@ -1140,6 +1176,9 @@ struct ieee80211_link_data {
 		struct ieee80211_link_data_ap ap;
 	} u;
 
+	/* protects replacing the u.ap template pointers, also without wiphy mutex */
+	spinlock_t ap_tmpl_lock;
+
 	struct ieee80211_tx_queue_params tx_conf[IEEE80211_NUM_ACS];
 
 	struct ieee80211_bss_conf *conf;
@@ -1154,6 +1193,21 @@ struct ieee80211_link_data {
 #endif
 };
 
+#define ap_tmpl_dereference(link, p)					\
+	rcu_dereference_protected(p, lockdep_is_held(&(link)->ap_tmpl_lock))
+
+#define ap_tmpl_replace(link, p, new)					\
+do {									\
+	typeof(ap_tmpl_dereference(link, p)) __old;			\
+									\
+	spin_lock(&(link)->ap_tmpl_lock);				\
+	__old = rcu_replace_pointer(p, new,				\
+				    lockdep_is_held(&(link)->ap_tmpl_lock));\
+	spin_unlock(&(link)->ap_tmpl_lock);				\
+	if (__old)							\
+		kfree_rcu(__old, rcu_head);				\
+} while (0)
+
 struct ieee80211_sub_if_data {
 	struct list_head list;
 
@@ -1164,8 +1218,6 @@ struct ieee80211_sub_if_data {
 
 	/* count for keys needing tailroom space allocation */
 	int crypto_tx_tailroom_needed_cnt;
-	int crypto_tx_tailroom_pending_dec;
-	struct wiphy_delayed_work dec_tailroom_needed_wk;
 
 	struct net_device *dev;
 	struct ieee80211_local *local;
@@ -1459,6 +1511,7 @@ struct ieee80211_local {
 	spinlock_t active_txq_lock[IEEE80211_NUM_ACS];
 	struct list_head active_txqs[IEEE80211_NUM_ACS];
 	u16 schedule_round[IEEE80211_NUM_ACS];
+	bool schedule_open[IEEE80211_NUM_ACS];
 
 	/* serializes ieee80211_handle_wake_tx_queue */
 	spinlock_t handle_wake_tx_queue_lock;
@@ -1499,6 +1552,9 @@ struct ieee80211_local {
 
 	/* protects the aggregated multicast list and filter calls */
 	spinlock_t filter_lock;
+
+	/* protects atomic iteration of each sdata key_list */
+	spinlock_t key_lock;
 
 	/* used for uploading changed mc list */
 	struct wiphy_work reconfig_filter;
@@ -1578,6 +1634,13 @@ struct ieee80211_local {
 	struct rhltable link_sta_hash;
 	struct timer_list sta_cleanup;
 	int sta_generation;
+	/*
+	 * stations waiting to be destroyed: the first list is covered by
+	 * the grace period of the pending sta_destroy_work, the second has
+	 * those removed while the work was already pending
+	 */
+	struct list_head sta_destroy_list, sta_destroy_new;
+	struct wiphy_rcu_work sta_destroy_work;
 
 	struct sk_buff_head pending[IEEE80211_MAX_QUEUES];
 	struct tasklet_struct tx_pending_tasklet;
@@ -1790,11 +1853,12 @@ struct ieee80211_csa_ie {
 };
 
 enum ieee80211_elems_parse_error {
-	IEEE80211_PARSE_ERR_INVALID_END		= BIT(0),
-	IEEE80211_PARSE_ERR_DUP_ELEM		= BIT(1),
-	IEEE80211_PARSE_ERR_BAD_ELEM_SIZE	= BIT(2),
-	IEEE80211_PARSE_ERR_UNEXPECTED_ELEM	= BIT(3),
-	IEEE80211_PARSE_ERR_DUP_NEST_ML_BASIC	= BIT(4),
+	IEEE80211_PARSE_ERR_INVALID_END			= BIT(0),
+	IEEE80211_PARSE_ERR_DUP_ELEM			= BIT(1),
+	IEEE80211_PARSE_ERR_BAD_ELEM_SIZE		= BIT(2),
+	IEEE80211_PARSE_ERR_UNEXPECTED_ELEM		= BIT(3),
+	IEEE80211_PARSE_ERR_DUP_NEST_ML_BASIC		= BIT(4),
+	IEEE80211_PARSE_ERR_INVALID_UHR_PARAM_UPD	= BIT(5),
 };
 
 /* Parsed Information Elements */
@@ -1804,6 +1868,9 @@ struct ieee802_11_elems {
 	u32 crc;
 	u8 frame_type;
 	bool from_ap;
+
+	/* the AP mode, not restricted to the parse mode */
+	enum ieee80211_conn_mode unrestricted_ap_mode;
 
 	/* pointers to IEs */
 	const struct ieee80211_tdls_lnkie *lnk_id;
@@ -1868,6 +1935,10 @@ struct ieee802_11_elems {
 	const struct ieee80211_ttlm_elem *ttlm[IEEE80211_TTLM_MAX_CNT];
 	const struct ieee80211_uhr_cap *uhr_cap;
 	const struct ieee80211_uhr_operation *uhr_operation;
+	const struct ieee80211_cip_cap *cip_cap;
+	const struct ieee80211_uhr_parameters_update *uhr_param_upd;
+	const struct ieee80211_smd_bss_trans_params_prep_resp *smd_prep_resp;
+	const struct ieee80211_smd_bss_trans_params_exec_resp *smd_exec_resp;
 
 	/* not the order in the psd values is per element, not per chandef */
 	struct ieee80211_parsed_tpe tpe;
@@ -1899,6 +1970,8 @@ struct ieee802_11_elems {
 	size_t ml_basic_len;
 	size_t ml_reconf_len;
 	size_t ml_epcs_len;
+	/* same for UHR parameters update */
+	size_t uhr_param_upd_len;
 
 	u8 ttlm_num;
 
@@ -2078,6 +2151,8 @@ int ieee80211_nan_set_local_sched(struct ieee80211_sub_if_data *sdata,
 				  struct cfg80211_nan_local_sched *sched);
 int ieee80211_nan_set_peer_sched(struct ieee80211_sub_if_data *sdata,
 				 struct cfg80211_nan_peer_sched *sched);
+int ieee80211_nan_set_non_evac_channels(struct ieee80211_sub_if_data *sdata,
+					struct cfg80211_nan_non_evac_channels *channels);
 void ieee80211_nan_free_peer_sched(struct ieee80211_nan_peer_sched *sched);
 void ieee80211_nan_update_ndi_carrier(struct ieee80211_sub_if_data *ndi_sdata);
 struct ieee80211_nan_channel *
@@ -2156,6 +2231,9 @@ int ieee80211_cancel_remain_on_channel(struct wiphy *wiphy,
 				       struct wireless_dev *wdev, u64 cookie);
 int ieee80211_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 		      struct cfg80211_mgmt_tx_params *params, u64 cookie);
+int ieee80211_mgmt_tx_unlocked(struct wiphy *wiphy, struct wireless_dev *wdev,
+			       struct cfg80211_mgmt_tx_params *params,
+			       u64 cookie);
 int ieee80211_mgmt_tx_cancel_wait(struct wiphy *wiphy,
 				  struct wireless_dev *wdev, u64 cookie);
 
@@ -2210,6 +2288,11 @@ void ieee80211_link_init(struct ieee80211_sub_if_data *sdata,
 			 int link_id,
 			 struct ieee80211_link_data *link,
 			 struct ieee80211_bss_conf *link_conf);
+struct ieee80211_link_data *
+ieee80211_alloc_link(struct ieee80211_sub_if_data *sdata, int link_id);
+void ieee80211_free_link(struct ieee80211_link_data *link);
+void ieee80211_link_attach(struct ieee80211_link_data *link);
+void ieee80211_link_detach(struct ieee80211_link_data *link);
 void ieee80211_link_stop(struct ieee80211_link_data *link);
 int ieee80211_vif_set_links(struct ieee80211_sub_if_data *sdata,
 			    u16 new_links, u16 dormant_links);
@@ -2233,8 +2316,7 @@ netdev_tx_t ieee80211_subif_start_xmit_8023(struct sk_buff *skb,
 void __ieee80211_subif_start_xmit(struct sk_buff *skb,
 				  struct net_device *dev,
 				  u32 info_flags,
-				  u32 ctrl_flags,
-				  u64 cookie);
+				  u32 ctrl_flags);
 struct sk_buff *
 ieee80211_build_data_template(struct ieee80211_sub_if_data *sdata,
 			      struct sk_buff *skb, u32 info_flags);
@@ -2326,13 +2408,21 @@ ieee80211_mgmt_ba(struct sk_buff *skb, const u8 *da,
 
 int __ieee80211_stop_tx_ba_session(struct sta_info *sta, u16 tid,
 				   enum ieee80211_agg_stop_reason reason);
+void ieee80211_sta_stop_tx_ba_sessions(struct sta_info *sta,
+				       enum ieee80211_agg_stop_reason reason);
 void ieee80211_start_tx_ba_cb(struct sta_info *sta, int tid,
 			      struct tid_ampdu_tx *tid_tx);
 void ieee80211_stop_tx_ba_cb(struct sta_info *sta, int tid,
 			     struct tid_ampdu_tx *tid_tx);
 void ieee80211_ba_session_work(struct wiphy *wiphy, struct wiphy_work *work);
+void ieee80211_ba_session_rcu_work(struct wiphy *wiphy, struct wiphy_work *work);
 void ieee80211_tx_ba_session_handle_start(struct sta_info *sta, int tid);
-void ieee80211_release_reorder_timeout(struct sta_info *sta, int tid);
+void ieee80211_tx_ba_session_handle_rcu(struct sta_info *sta, int tid,
+					bool blocked);
+int ieee80211_stop_tx_ba_session_deferred(struct sta_info *sta, u16 tid,
+					  enum ieee80211_agg_stop_reason reason);
+void ieee80211_release_reorder_timeout(struct sta_info *sta, int tid)
+	__must_hold_shared(RCU);
 
 u8 ieee80211_mcs_to_chains(const struct ieee80211_mcs_info *mcs);
 enum nl80211_smps_mode
@@ -2388,7 +2478,6 @@ ieee80211_he_op_ie_to_bss_conf(struct ieee80211_vif *vif,
 			const struct ieee80211_he_operation *he_op_ie_elem);
 
 /* S1G */
-void ieee80211_s1g_sta_rate_init(struct sta_info *sta);
 bool ieee80211_s1g_is_twt_setup(struct sk_buff *skb);
 void ieee80211_s1g_rx_twt_action(struct ieee80211_sub_if_data *sdata,
 				 struct sk_buff *skb);
@@ -2460,11 +2549,14 @@ void ieee80211_clear_tpe(struct ieee80211_parsed_tpe *tpe);
 void ieee80211_set_wmm_default(struct ieee80211_link_data *link,
 			       bool bss_notify, bool enable_qos);
 void ieee80211_xmit(struct ieee80211_sub_if_data *sdata,
-		    struct sta_info *sta, struct sk_buff *skb);
+		    struct sta_info *sta, struct sk_buff *skb)
+	__must_hold_shared(RCU);
 
 void __ieee80211_tx_skb_tid_band(struct ieee80211_sub_if_data *sdata,
-				 struct sk_buff *skb, int tid, int link_id,
-				 enum nl80211_band band);
+				 struct sk_buff *skb, struct sta_info *sta,
+				 int tid, int link_id,
+				 enum nl80211_band band)
+	__must_hold_shared(RCU);
 
 static inline bool ieee80211_require_encrypted_assoc(__le16 fc,
 						     struct sta_info *sta)
@@ -2472,30 +2564,47 @@ static inline bool ieee80211_require_encrypted_assoc(__le16 fc,
 	return sta && sta->sta.epp_peer && ieee80211_is_assoc(fc);
 }
 
-/* sta_out needs to be checked for ERR_PTR() before using */
-int ieee80211_lookup_ra_sta(struct ieee80211_sub_if_data *sdata,
-			    struct sk_buff *skb,
-			    struct sta_info **sta_out, bool bss);
-
 static inline void
 ieee80211_tx_skb_tid_band(struct ieee80211_sub_if_data *sdata,
 			  struct sk_buff *skb, int tid,
 			  enum nl80211_band band)
 {
 	rcu_read_lock();
-	__ieee80211_tx_skb_tid_band(sdata, skb, tid, -1, band);
+	__ieee80211_tx_skb_tid_band(sdata, skb, ERR_PTR(-ENOENT),
+				    tid, -1, band);
 	rcu_read_unlock();
 }
 
 void ieee80211_tx_skb_tid(struct ieee80211_sub_if_data *sdata,
-			  struct sk_buff *skb, int tid, int link_id);
+			  struct sk_buff *skb, struct sta_info *sta,
+			  int tid, int link_id);
 
 static inline void ieee80211_tx_skb(struct ieee80211_sub_if_data *sdata,
 				    struct sk_buff *skb)
 {
 	/* Send all internal mgmt frames on VO. Accordingly set TID to 7. */
-	ieee80211_tx_skb_tid(sdata, skb, 7, -1);
+	ieee80211_tx_skb_tid(sdata, skb, NULL, 7, -1);
 }
+
+/**
+ * enum ieee80211_parse_action_frame - action frame context for element parsing
+ *
+ * Some elements reuse the same element ID for different structures depending
+ * on which action frame they appear in. This selects the action frame the
+ * elements came from so the parser can extract the correct variant.
+ *
+ * @IEEE80211_PARSE_ACTION_FRAME_UNSPECIFIED: not one of the action frames that
+ *	need such disambiguation - parse elements normally
+ * @IEEE80211_PARSE_ACTION_FRAME_ST_PREP_RESP: SMD transition preparation
+ *	response
+ * @IEEE80211_PARSE_ACTION_FRAME_ST_EXEC_RESP: SMD transition execution
+ *	response
+ */
+enum ieee80211_parse_action_frame {
+	IEEE80211_PARSE_ACTION_FRAME_UNSPECIFIED = 0,
+	IEEE80211_PARSE_ACTION_FRAME_ST_PREP_RESP,
+	IEEE80211_PARSE_ACTION_FRAME_ST_EXEC_RESP,
+};
 
 /**
  * struct ieee80211_elems_parse_params - element parsing parameters
@@ -2516,6 +2625,9 @@ static inline void ieee80211_tx_skb(struct ieee80211_sub_if_data *sdata,
  *	(or re-association) response frame if this is given
  * @from_ap: frame is received from an AP (currently used only
  *	for EHT capabilities parsing)
+ * @action_frame: which action frame the elements came from, to
+ *	disambiguate elements that reuse the same element ID across different
+ *	action frames, or %IEEE80211_PARSE_ACTION_FRAME_UNSPECIFIED
  */
 struct ieee80211_elems_parse_params {
 	enum ieee80211_conn_mode mode;
@@ -2527,10 +2639,11 @@ struct ieee80211_elems_parse_params {
 	struct cfg80211_bss *bss;
 	int link_id;
 	bool from_ap;
+	enum ieee80211_parse_action_frame action_frame;
 };
 
 struct ieee802_11_elems *
-ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params);
+ieee802_11_parse_elems_full(const struct ieee80211_elems_parse_params *params);
 
 static inline struct ieee802_11_elems *
 ieee802_11_parse_elems(const u8 *start, size_t len, u8 type,
@@ -2772,6 +2885,8 @@ int ieee80211_put_uhr_cap(struct sk_buff *skb,
 			  const struct ieee80211_supported_band *sband);
 void ieee80211_put_reg_conn(struct ieee80211_sub_if_data *sdata,
 			    struct sk_buff *skb);
+int ieee80211_put_cip_cap(struct sk_buff *skb,
+			  struct ieee80211_sub_if_data *sdata);
 
 /* channel management */
 bool ieee80211_chandef_ht_oper(const struct ieee80211_ht_operation *ht_oper,
@@ -2980,7 +3095,7 @@ void
 ieee80211_uhr_cap_ie_to_sta_uhr_cap(struct ieee80211_sub_if_data *sdata,
 				    struct ieee80211_supported_band *sband,
 				    const struct ieee80211_uhr_cap *uhr_cap,
-				    u8 uhr_cap_len,
+				    bool from_ap,
 				    struct link_sta_info *link_sta);
 
 #if IS_ENABLED(CONFIG_MAC80211_KUNIT_TEST)
