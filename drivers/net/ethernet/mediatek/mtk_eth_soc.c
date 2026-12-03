@@ -81,6 +81,7 @@ static const struct mtk_reg_map mtk_reg_map = {
 	},
 	.qdma = {
 		.qtx_cfg	= 0x1800,
+		.page		= 0x19f0,
 		.qtx_sch	= 0x1804,
 		.rx_ptr		= 0x1900,
 		.rx_cnt_cfg	= 0x1904,
@@ -159,6 +160,7 @@ static const struct mtk_reg_map mt7986_reg_map = {
 	},
 	.qdma = {
 		.qtx_cfg	= 0x4400,
+		.page		= 0x45f0,
 		.qtx_sch	= 0x4404,
 		.rx_ptr		= 0x4500,
 		.rx_cnt_cfg	= 0x4504,
@@ -226,6 +228,7 @@ static const struct mtk_reg_map mt7988_reg_map = {
 	},
 	.qdma = {
 		.qtx_cfg	= 0x4400,
+		.page		= 0x45f0,
 		.qtx_sch	= 0x4404,
 		.rx_ptr		= 0x4500,
 		.rx_cnt_cfg	= 0x4504,
@@ -3026,6 +3029,729 @@ static int mtk_napi_rx(struct napi_struct *napi, int budget)
 	return rx_done_total;
 }
 
+/* QDMA shaping and priority queues (debugfs qos_sched, qos_queue, qos_map).
+ *
+ * A rate written to a queue that carried traffic hung all DMA on MT7988
+ * (wan's queue 1, three times), so this never touches a queue or a
+ * scheduler that traffic may use: only queues no GMAC and no DSA port
+ * uses are set up, the rate of scheduler 0 (the port queues) is never
+ * written, and neither a queue nor a scheduler can be changed while a map
+ * steers traffic into it. A queue on scheduler 0 with its own max rate is
+ * what mtk_set_queue_speed() sets up for a DSA port. Only QTX_SCH and the scheduler rate are
+ * written, read-modify-write; QTX_CFG is left as mtk_tx_alloc() set it.
+ * MT7988 keeps the pre-v3 QTX_SCH layout like mtk_set_queue_speed();
+ * the v3 layout (MT7987) is not supported here.
+ */
+bool mtk_qos_supported(struct mtk_eth *eth)
+{
+	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA) ||
+	    !mtk_is_netsys_v2_or_greater(eth))
+		return false;
+
+	return !mtk_is_netsys_v3_or_greater(eth) ||
+	       eth->soc->caps == MT7988_CAPS;
+}
+
+/* The queue for priority @prio of GMAC @id, -1 for its own queue. Called
+ * without the lock from the TX path: entries are written queue last.
+ */
+int mtk_qos_lookup(struct mtk_eth *eth, int id, u32 prio)
+{
+	struct mtk_qos_map *m = &eth->qos.map[id];
+	struct mtk_qos_tc *t = &eth->qos.tc[id];
+	u32 ets = READ_ONCE(t->ets);
+	int i, q;
+
+	/* the band as sch_ets picks it without filters: its own class in the
+	 * priority, else the priomap, where a priority with a foreign major
+	 * counts as 0
+	 */
+	if (ets) {
+		u32 band = TC_H_MIN(prio);
+
+		if (TC_H_MAJ(prio) != TC_H_MAJ(ets))
+			band = READ_ONCE(t->priomap[TC_H_MAJ(prio) ? 0 :
+						    prio & TC_PRIO_MAX]) + 1;
+		else if (!band || band > READ_ONCE(t->bands))
+			band = READ_ONCE(t->priomap[0]) + 1;
+		if (band <= MTK_QOS_TC_BANDS)
+			return READ_ONCE(t->queue[band - 1]);
+	}
+
+	if (prio) {
+		for (i = 0; i < MTK_QOS_PRIO_NUM; i++) {
+			q = READ_ONCE(m->queue[i]);
+			if (q >= 0 && READ_ONCE(m->prio[i]) == prio)
+				return q;
+		}
+	}
+
+	return READ_ONCE(m->def);
+}
+
+/* The same for a flow leaving through @dev: only a GMAC that is not a DSA
+ * conduit has a map.
+ */
+int mtk_qos_dev_queue(struct mtk_eth *eth, struct net_device *dev, u32 prio)
+{
+	int i;
+
+	if (!dev || netdev_uses_dsa(dev))
+		return -1;
+
+	for (i = 0; i < MTK_MAX_DEVS; i++)
+		if (eth->netdev[i] == dev)
+			return mtk_qos_lookup(eth, i, prio);
+
+	return -1;
+}
+
+/* The queues the GMACs (mac id) and the DSA user ports (3 + port, the
+ * queue mtk_set_queue_speed() rates at link up) send through.
+ */
+u32 mtk_qos_port_queues(struct mtk_eth *eth)
+{
+	u32 m = GENMASK(MTK_MAX_DEVS - 1, 0);
+#if IS_ENABLED(CONFIG_NET_DSA)
+	struct dsa_port *dp;
+	int i, q;
+
+	for (i = 0; i < MTK_MAX_DEVS; i++) {
+		if (!eth->netdev[i] || !netdev_uses_dsa(eth->netdev[i]))
+			continue;
+
+		dsa_switch_for_each_user_port(dp, eth->netdev[i]->dsa_ptr->ds) {
+			q = dp->index + MTK_QDMA_DSA_QUEUE_BASE;
+			if (q < MTK_QDMA_NUM_QUEUES)
+				m |= BIT(q);
+		}
+	}
+#endif
+	return m;
+}
+
+static bool mtk_qos_queue_mapped(struct mtk_eth *eth, int q)
+{
+	struct mtk_qos_map *m;
+	int i, j;
+
+	for (i = 0; i < MTK_MAX_DEVS; i++) {
+		for (j = 0; j < eth->qos.tc[i].bands; j++)
+			if (eth->qos.tc[i].queue[j] == q)
+				return true;
+		m = &eth->qos.map[i];
+		if (m->def == q)
+			return true;
+		for (j = 0; j < MTK_QOS_PRIO_NUM; j++)
+			if (m->queue[j] == q)
+				return true;
+	}
+
+	return false;
+}
+
+/* mantissa and exponent of a rate in kbit/s, rounded down */
+static u32 mtk_qos_rate(u32 kbps, u32 *exp)
+{
+	*exp = 0;
+	while (kbps > 127) {
+		kbps /= 10;
+		(*exp)++;
+	}
+
+	return kbps;
+}
+
+u32 mtk_qos_read_queue(struct mtk_eth *eth, int q)
+{
+	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+
+	mtk_w32(eth, q / MTK_QTX_PER_PAGE, reg_map->qdma.page);
+	return mtk_r32(eth, reg_map->qdma.qtx_sch +
+			    (q % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+}
+
+static void mtk_qos_write_queue(struct mtk_eth *eth, int q, u32 val)
+{
+	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+
+	mtk_w32(eth, q / MTK_QTX_PER_PAGE, reg_map->qdma.page);
+	mtk_w32(eth, val, reg_map->qdma.qtx_sch +
+			  (q % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+}
+
+u32 mtk_qos_read_sch(struct mtk_eth *eth, int sched)
+{
+	u32 val = mtk_r32(eth, eth->soc->reg_map->qdma.tx_sch_rate +
+			       (sched >> 1) * 4);
+
+	return (val >> ((sched & 1) * 16)) & MTK_QDMA_TX_SCH;
+}
+
+static void mtk_qos_write_sch(struct mtk_eth *eth, int sched, u16 field)
+{
+	u32 reg = eth->soc->reg_map->qdma.tx_sch_rate + (sched >> 1) * 4;
+	u32 shift = (sched & 1) * 16;
+	u32 val = mtk_r32(eth, reg);
+
+	val &= ~(MTK_QDMA_TX_SCH << shift);
+	val |= (u32)field << shift;
+	mtk_w32(eth, val, reg);
+}
+
+static bool mtk_qos_sched_tc(struct mtk_eth *eth, int sched)
+{
+	int i;
+
+	for (i = 0; i < MTK_MAX_DEVS; i++)
+		if (eth->qos.tc[i].sched == sched)
+			return true;
+
+	return false;
+}
+
+static bool mtk_qos_sched_mapped(struct mtk_eth *eth, int sched)
+{
+	int q;
+
+	if (mtk_qos_sched_tc(eth, sched))
+		return true;
+
+	for (q = 0; q < MTK_QDMA_NUM_QUEUES; q++)
+		if ((eth->qos.queues & BIT(q)) &&
+		    FIELD_GET(MTK_QTX_SCH_TX_SEL_V2, eth->qos.qtx_sch[q]) == sched &&
+		    mtk_qos_queue_mapped(eth, q))
+			return true;
+
+	return false;
+}
+
+#define MTK_QOS_QTX_SCH_OWN	(MTK_QTX_SCH_TX_SEL_V2 |			\
+				 MTK_QTX_SCH_MIN_RATE_EN |			\
+				 MTK_QTX_SCH_MIN_RATE_MAN |			\
+				 MTK_QTX_SCH_MIN_RATE_EXP |			\
+				 MTK_QTX_SCH_MAX_RATE_EN |			\
+				 MTK_QTX_SCH_MAX_RATE_WEIGHT |			\
+				 MTK_QTX_SCH_MAX_RATE_MAN |			\
+				 MTK_QTX_SCH_MAX_RATE_EXP)
+
+static int mtk_qos_check_queue(struct mtk_eth *eth, int q)
+{
+	if (!mtk_qos_supported(eth))
+		return -EOPNOTSUPP;
+	if (q < 0 || q >= MTK_QDMA_NUM_QUEUES)
+		return -EINVAL;
+	if (mtk_qos_port_queues(eth) & BIT(q))
+		return -EBUSY;
+	if (mtk_qos_queue_mapped(eth, q))
+		return -EBUSY;
+
+	return 0;
+}
+
+int mtk_qos_set_queue(struct mtk_eth *eth, int q, int sched, u32 min_kbps,
+		      u32 max_kbps, u32 weight)
+{
+	u32 val, man, exp;
+	int err;
+
+	if (sched < 0 || sched >= MTK_QOS_SCHED_NUM ||
+	    weight < 1 || weight > FIELD_MAX(MTK_QTX_SCH_MAX_RATE_WEIGHT) ||
+	    min_kbps > 10000000 || max_kbps > 10000000 ||
+	    (max_kbps && min_kbps > max_kbps))
+		return -EINVAL;
+
+	mutex_lock(&eth->qos.lock);
+	err = mtk_qos_check_queue(eth, q);
+	if (!err && mtk_qos_sched_tc(eth, sched))
+		err = -EBUSY;
+	if (err)
+		goto out;
+
+	val = mtk_qos_read_queue(eth, q) & ~MTK_QOS_QTX_SCH_OWN;
+	val |= FIELD_PREP(MTK_QTX_SCH_TX_SEL_V2, sched);
+	if (min_kbps) {
+		man = mtk_qos_rate(min_kbps, &exp);
+		val |= MTK_QTX_SCH_MIN_RATE_EN |
+		       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN, man) |
+		       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP, exp);
+	}
+	if (max_kbps) {
+		man = mtk_qos_rate(max_kbps, &exp);
+		val |= MTK_QTX_SCH_MAX_RATE_EN |
+		       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_MAN, man) |
+		       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_EXP, exp);
+	}
+	val |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_WEIGHT, weight);
+
+	mtk_qos_write_queue(eth, q, val);
+	eth->qos.qtx_sch[q] = val;
+	eth->qos.queues |= BIT(q);
+out:
+	mutex_unlock(&eth->qos.lock);
+	return err;
+}
+
+/* back to what mtk_tx_alloc() writes: scheduler 0, min 10 Mbps, no max */
+int mtk_qos_clear_queue(struct mtk_eth *eth, int q)
+{
+	u32 val;
+	int err;
+
+	mutex_lock(&eth->qos.lock);
+	err = mtk_qos_check_queue(eth, q);
+	if (err)
+		goto out;
+
+	val = mtk_qos_read_queue(eth, q) & ~MTK_QOS_QTX_SCH_OWN;
+	val |= MTK_QTX_SCH_MIN_RATE_EN |
+	       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN, 1) |
+	       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP, 4);
+	mtk_qos_write_queue(eth, q, val);
+	eth->qos.queues &= ~BIT(q);
+out:
+	mutex_unlock(&eth->qos.lock);
+	return err;
+}
+
+int mtk_qos_set_sched(struct mtk_eth *eth, int sched, bool wfq, u32 kbps)
+{
+	u32 man, exp;
+	u16 field = 0;
+	int err = 0;
+
+	if (!mtk_qos_supported(eth))
+		return -EOPNOTSUPP;
+	if (sched < 1 || sched >= MTK_QOS_SCHED_NUM || kbps > 10000000)
+		return -EINVAL;
+
+	mutex_lock(&eth->qos.lock);
+	if (mtk_qos_sched_mapped(eth, sched)) {
+		err = -EBUSY;
+		goto out;
+	}
+
+	if (wfq)
+		field |= MTK_QDMA_TX_SCH_MAX_WFQ;
+	if (kbps) {
+		man = mtk_qos_rate(kbps, &exp);
+		field |= MTK_QDMA_TX_SCH_RATE_EN |
+			 FIELD_PREP(MTK_QDMA_TX_SCH_RATE_MAN, man) |
+			 FIELD_PREP(MTK_QDMA_TX_SCH_RATE_EXP, exp);
+	}
+
+	mtk_qos_write_sch(eth, sched, field);
+	eth->qos.sch[sched] = field;
+	eth->qos.scheds |= BIT(sched);
+out:
+	mutex_unlock(&eth->qos.lock);
+	return err;
+}
+
+/* Steer GMAC @dev's traffic with priority @prio (or all of it, @def) into
+ * queue @q, or back to the GMAC's own queue (@q < 0). A queue must be set
+ * up first, and a priority 0 is no priority.
+ */
+int mtk_qos_set_map(struct mtk_eth *eth, struct net_device *dev, bool def,
+		    u32 prio, int q)
+{
+	struct mtk_qos_map *m;
+	int i, id = -1, slot = -1;
+	int err = 0;
+
+	if (!mtk_qos_supported(eth))
+		return -EOPNOTSUPP;
+	if (!def && !prio)
+		return -EINVAL;
+
+	for (i = 0; i < MTK_MAX_DEVS; i++)
+		if (eth->netdev[i] == dev && !netdev_uses_dsa(dev))
+			id = i;
+	if (id < 0)
+		return -ENODEV;
+
+	mutex_lock(&eth->qos.lock);
+	if (q >= 0 && (q >= MTK_QDMA_NUM_QUEUES ||
+		       !(eth->qos.queues & BIT(q)))) {
+		err = -EINVAL;
+		goto out;
+	}
+
+	m = &eth->qos.map[id];
+	if (def) {
+		WRITE_ONCE(m->def, q < 0 ? -1 : q);
+		goto out;
+	}
+
+	for (i = 0; i < MTK_QOS_PRIO_NUM; i++) {
+		if (m->queue[i] >= 0 && m->prio[i] == prio) {
+			slot = i;
+			break;
+		}
+		if (m->queue[i] < 0 && slot < 0)
+			slot = i;
+	}
+
+	if (q < 0) {
+		if (slot >= 0 && m->queue[slot] >= 0 && m->prio[slot] == prio)
+			WRITE_ONCE(m->queue[slot], -1);
+		goto out;
+	}
+	if (slot < 0) {
+		err = -ENOSPC;
+		goto out;
+	}
+
+	/* a reader may see the old queue with the new priority otherwise */
+	WRITE_ONCE(m->queue[slot], -1);
+	WRITE_ONCE(m->prio[slot], prio);
+	WRITE_ONCE(m->queue[slot], q);
+out:
+	mutex_unlock(&eth->qos.lock);
+	return err;
+}
+
+/* Offloaded tc qdiscs (TC_SETUP_QDISC_TBF / _ETS) on a GMAC that is not a
+ * DSA conduit, so the QDMA can be set up the standard way, e.g. from
+ * systemd-networkd's [TokenBucketFilter] and [EnhancedTransmissionSelection]:
+ *  - a TBF on the root becomes a scheduler (1-3) with the TBF's rate;
+ *  - an ETS on the root or under that TBF gets a free queue (8-15) per band
+ *    on that scheduler (WFQ). The strict band, at most one and the first as
+ *    in ETS, gets the scheduler's rate as its minimum: a queue under its
+ *    minimum is served first, so it always is. The other bands get QDMA
+ *    weights in the ratio of their quanta. The priomap steers the CPU path
+ *    (mtk_select_queue) and flows the PPE forwards (mtk_qos_dev_queue).
+ * The software qdiscs keep running as usual; everything is restored with
+ * the rest at every DMA start.
+ */
+static struct mtk_qos_tc *mtk_qos_tc_of(struct net_device *dev)
+{
+	struct mtk_mac *mac = netdev_priv(dev);
+
+	if (!mtk_qos_supported(mac->hw) || netdev_uses_dsa(dev))
+		return NULL;
+
+	return &mac->hw->qos.tc[mac->id];
+}
+
+static int mtk_qos_free_sched(struct mtk_eth *eth)
+{
+	int s, q;
+
+	for (s = 1; s < MTK_QOS_SCHED_NUM; s++) {
+		if ((eth->qos.scheds & BIT(s)) || mtk_qos_sched_tc(eth, s))
+			continue;
+		for (q = 0; q < MTK_QDMA_NUM_QUEUES; q++)
+			if ((eth->qos.queues & BIT(q)) &&
+			    FIELD_GET(MTK_QTX_SCH_TX_SEL_V2,
+				      eth->qos.qtx_sch[q]) == s)
+				break;
+		if (q == MTK_QDMA_NUM_QUEUES)
+			return s;
+	}
+
+	return -ENOSPC;
+}
+
+static int mtk_qos_free_queue(struct mtk_eth *eth)
+{
+	u32 busy = mtk_qos_port_queues(eth) | eth->qos.queues;
+	int q;
+
+	for (q = 0; q < MTK_QDMA_NUM_QUEUES; q++)
+		if (!(busy & BIT(q)) && !mtk_qos_queue_mapped(eth, q))
+			return q;
+
+	return -ENOSPC;
+}
+
+/* scheduler @sched as WFQ with rate @kbps (0: none); cached for restore */
+static void mtk_qos_tc_write_sched(struct mtk_eth *eth, int sched, u32 kbps)
+{
+	u16 field = MTK_QDMA_TX_SCH_MAX_WFQ;
+	u32 man, exp;
+
+	if (kbps) {
+		man = mtk_qos_rate(kbps, &exp);
+		field |= MTK_QDMA_TX_SCH_RATE_EN |
+			 FIELD_PREP(MTK_QDMA_TX_SCH_RATE_MAN, man) |
+			 FIELD_PREP(MTK_QDMA_TX_SCH_RATE_EXP, exp);
+		eth->qos.scheds |= BIT(sched);
+	} else {
+		eth->qos.scheds &= ~BIT(sched);
+	}
+	eth->qos.sch[sched] = field;
+	mtk_qos_write_sch(eth, sched, field);
+}
+
+static void mtk_qos_tc_write_queue(struct mtk_eth *eth, int q, int sched,
+				   u32 min_kbps, u32 weight)
+{
+	u32 val, man, exp;
+
+	val = mtk_qos_read_queue(eth, q) & ~MTK_QOS_QTX_SCH_OWN;
+	val |= FIELD_PREP(MTK_QTX_SCH_TX_SEL_V2, sched) |
+	       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_WEIGHT, weight);
+	if (min_kbps) {
+		man = mtk_qos_rate(min_kbps, &exp);
+		val |= MTK_QTX_SCH_MIN_RATE_EN |
+		       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN, man) |
+		       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP, exp);
+	}
+	mtk_qos_write_queue(eth, q, val);
+	eth->qos.qtx_sch[q] = val;
+	eth->qos.queues |= BIT(q);
+}
+
+/* back to what mtk_tx_alloc() writes: scheduler 0, min 10 Mbit/s */
+static void mtk_qos_tc_clear_queue(struct mtk_eth *eth, int q)
+{
+	u32 val = mtk_qos_read_queue(eth, q) & ~MTK_QOS_QTX_SCH_OWN;
+
+	val |= MTK_QTX_SCH_MIN_RATE_EN |
+	       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN, 1) |
+	       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP, 4);
+	mtk_qos_write_queue(eth, q, val);
+	eth->qos.queues &= ~BIT(q);
+}
+
+/* the minimum of a DRR band: the 10 Mbit/s of mtk_tx_alloc() */
+#define MTK_QOS_TC_DRR_MIN_KBPS	10000
+
+/* the rate a strict band gets as its minimum: the scheduler's, or line */
+static u32 mtk_qos_tc_strict_kbps(struct mtk_qos_tc *t)
+{
+	return t->tbf ? t->tbf_kbps : 10000000;
+}
+
+static void mtk_qos_tc_ets_clear(struct mtk_eth *eth, struct mtk_qos_tc *t)
+{
+	int i;
+
+	WRITE_ONCE(t->ets, 0);
+	for (i = 0; i < t->bands; i++) {
+		mtk_qos_tc_clear_queue(eth, t->queue[i]);
+		WRITE_ONCE(t->queue[i], -1);
+	}
+	t->bands = 0;
+	t->strict = -1;
+}
+
+static void mtk_qos_tc_put_sched(struct mtk_eth *eth, struct mtk_qos_tc *t)
+{
+	if (t->tbf || t->ets || t->sched < 0)
+		return;
+	mtk_qos_tc_write_sched(eth, t->sched, 0);
+	t->sched = -1;
+}
+
+static int mtk_qos_tc_get_sched(struct mtk_eth *eth, struct mtk_qos_tc *t)
+{
+	int s;
+
+	if (t->sched >= 0)
+		return 0;
+	s = mtk_qos_free_sched(eth);
+	if (s < 0)
+		return s;
+	t->sched = s;
+	mtk_qos_tc_write_sched(eth, s, 0);
+
+	return 0;
+}
+
+int mtk_qos_setup_tc_tbf(struct net_device *dev, struct tc_tbf_qopt_offload *opt)
+{
+	struct mtk_qos_tc *t = mtk_qos_tc_of(dev);
+	struct mtk_mac *mac = netdev_priv(dev);
+	struct mtk_eth *eth = mac->hw;
+	u64 kbps;
+	int err = 0;
+
+	if (!t)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&eth->qos.lock);
+	switch (opt->command) {
+	case TC_TBF_REPLACE:
+		if (opt->parent != TC_H_ROOT) {
+			NL_SET_ERR_MSG_MOD(opt->extack,
+					   "QDMA offload: TBF only on the root");
+			err = -EOPNOTSUPP;
+			break;
+		}
+		kbps = div_u64(opt->replace_params.rate.rate_bytes_ps * 8, 1000);
+		if (!kbps || kbps > 10000000) {
+			NL_SET_ERR_MSG_MOD(opt->extack,
+					   "QDMA offload: rate out of range");
+			err = -EOPNOTSUPP;
+			break;
+		}
+		err = mtk_qos_tc_get_sched(eth, t);
+		if (err) {
+			NL_SET_ERR_MSG_MOD(opt->extack,
+					   "QDMA offload: no free scheduler");
+			break;
+		}
+		t->tbf = opt->handle;
+		t->tbf_kbps = kbps;
+		mtk_qos_tc_write_sched(eth, t->sched, kbps);
+		/* the strict band's minimum follows the rate */
+		if (t->strict >= 0)
+			mtk_qos_tc_write_queue(eth, t->queue[t->strict], t->sched,
+					       kbps, 15);
+		netdev_info(dev, "QDMA scheduler %d: %llu kbit/s\n", t->sched,
+			    kbps);
+		break;
+	case TC_TBF_DESTROY:
+		if (t->tbf != opt->handle)
+			break;
+		t->tbf = 0;
+		t->tbf_kbps = 0;
+		if (t->sched >= 0)
+			mtk_qos_tc_write_sched(eth, t->sched, 0);
+		mtk_qos_tc_put_sched(eth, t);
+		break;
+	case TC_TBF_STATS:
+		err = t->tbf == opt->handle ? 0 : -EOPNOTSUPP;
+		break;
+	case TC_TBF_GRAFT:
+		break;
+	default:
+		err = -EOPNOTSUPP;
+	}
+	mutex_unlock(&eth->qos.lock);
+
+	return err;
+}
+
+int mtk_qos_setup_tc_ets(struct net_device *dev, struct tc_ets_qopt_offload *opt)
+{
+	struct mtk_qos_tc *t = mtk_qos_tc_of(dev);
+	struct tc_ets_qopt_offload_replace_params *p = &opt->replace_params;
+	struct mtk_mac *mac = netdev_priv(dev);
+	struct mtk_eth *eth = mac->hw;
+	unsigned int i, strict = 0, qmax = 0;
+	int err = 0, q;
+	u32 w;
+
+	if (!t)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&eth->qos.lock);
+	switch (opt->command) {
+	case TC_ETS_REPLACE:
+		if (opt->parent != TC_H_ROOT &&
+		    (!t->tbf || TC_H_MAJ(opt->parent) != TC_H_MAJ(t->tbf))) {
+			netdev_warn(dev, "QDMA offload: ETS only on the root or under the offloaded TBF\n");
+			err = -EOPNOTSUPP;
+			break;
+		}
+		for (i = 0; i < p->bands; i++) {
+			if (!p->quanta[i])
+				strict++;
+			qmax = max(qmax, p->quanta[i]);
+		}
+		if (p->bands > MTK_QOS_TC_BANDS || strict > 1) {
+			netdev_warn(dev, "QDMA offload: ETS needs at most %d bands and one strict band\n",
+				    MTK_QOS_TC_BANDS);
+			err = -EOPNOTSUPP;
+			break;
+		}
+		/* a new setup replaces the old one as a whole */
+		mtk_qos_tc_ets_clear(eth, t);
+		err = mtk_qos_tc_get_sched(eth, t);
+		if (err)
+			break;
+		for (i = 0; i < p->bands; i++) {
+			q = mtk_qos_free_queue(eth);
+			if (q < 0) {
+				err = q;
+				break;
+			}
+			if (!p->quanta[i]) {
+				mtk_qos_tc_write_queue(eth, q, t->sched,
+						       mtk_qos_tc_strict_kbps(t), 15);
+				t->strict = i;
+			} else {
+				/* keep the minimum every queue has after
+				 * mtk_tx_alloc(): without one the QDMA gives
+				 * the queue unlimited priority and it starves
+				 * the strict band
+				 */
+				w = DIV_ROUND_CLOSEST(15 * p->quanta[i], qmax);
+				mtk_qos_tc_write_queue(eth, q, t->sched,
+						       MTK_QOS_TC_DRR_MIN_KBPS,
+						       clamp_t(u32, w, 1, 14));
+			}
+			WRITE_ONCE(t->queue[i], q);
+			t->bands = i + 1;
+		}
+		if (err) {
+			mtk_qos_tc_ets_clear(eth, t);
+			mtk_qos_tc_put_sched(eth, t);
+			netdev_warn(dev, "QDMA offload: not enough free queues\n");
+			break;
+		}
+		memcpy(t->priomap, p->priomap, sizeof(t->priomap));
+		WRITE_ONCE(t->ets, opt->handle);
+		netdev_info(dev, "QDMA offload: ETS %d bands (%u strict) on scheduler %d\n",
+			    p->bands, strict, t->sched);
+		break;
+	case TC_ETS_DESTROY:
+		if (t->ets != opt->handle)
+			break;
+		mtk_qos_tc_ets_clear(eth, t);
+		mtk_qos_tc_put_sched(eth, t);
+		break;
+	case TC_ETS_STATS:
+		err = t->ets == opt->handle ? 0 : -EOPNOTSUPP;
+		break;
+	case TC_ETS_GRAFT:
+		break;
+	default:
+		err = -EOPNOTSUPP;
+	}
+	mutex_unlock(&eth->qos.lock);
+
+	return err;
+}
+
+static void mtk_qos_init(struct mtk_eth *eth)
+{
+	int i, j;
+
+	mutex_init(&eth->qos.lock);
+	for (i = 0; i < MTK_MAX_DEVS; i++) {
+		eth->qos.map[i].def = -1;
+		for (j = 0; j < MTK_QOS_PRIO_NUM; j++)
+			eth->qos.map[i].queue[j] = -1;
+		eth->qos.tc[i].sched = -1;
+		eth->qos.tc[i].strict = -1;
+		for (j = 0; j < MTK_QOS_TC_BANDS; j++)
+			eth->qos.tc[i].queue[j] = -1;
+	}
+}
+
+/* mtk_tx_alloc() has just written the defaults: put the setup back */
+static void mtk_qos_restore(struct mtk_eth *eth)
+{
+	int i;
+
+	if (!mtk_qos_supported(eth))
+		return;
+
+	for (i = 0; i < MTK_QDMA_NUM_QUEUES; i++)
+		if (eth->qos.queues & BIT(i))
+			mtk_qos_write_queue(eth, i, eth->qos.qtx_sch[i]);
+
+	for (i = 1; i < MTK_QOS_SCHED_NUM; i++)
+		if (eth->qos.scheds & BIT(i))
+			mtk_qos_write_sch(eth, i, eth->qos.sch[i]);
+
+	mtk_w32(eth, 0, eth->soc->reg_map->qdma.page);
+}
+
 static int mtk_tx_alloc(struct mtk_eth *eth)
 {
 	const struct mtk_soc_data *soc = eth->soc;
@@ -3124,6 +3850,7 @@ static int mtk_tx_alloc(struct mtk_eth *eth)
 		mtk_w32(eth, val, soc->reg_map->qdma.tx_sch_rate);
 		if (mtk_is_netsys_v2_or_greater(eth))
 			mtk_w32(eth, val, soc->reg_map->qdma.tx_sch_rate + 4);
+		mtk_qos_restore(eth);
 	} else {
 		mtk_w32(eth, ring->phys_pdma, MT7628_TX_BASE_PTR0);
 		mtk_w32(eth, ring_size, MT7628_TX_MAX_CNT0);
@@ -5850,11 +6577,16 @@ static u16 mtk_select_queue(struct net_device *dev, struct sk_buff *skb,
 {
 	struct mtk_mac *mac = netdev_priv(dev);
 	unsigned int queue = 0;
+	int q;
 
-	if (netdev_uses_dsa(dev))
+	if (netdev_uses_dsa(dev)) {
 		queue = skb_get_queue_mapping(skb) + 3;
-	else
+	} else {
 		queue = mac->id;
+		q = mtk_qos_lookup(mac->hw, mac->id, skb->priority);
+		if (q >= 0)
+			queue = q;
+	}
 
 	if (queue >= dev->num_tx_queues)
 		queue = 0;
@@ -6346,6 +7078,7 @@ static int mtk_probe(struct platform_device *pdev)
 
 	spin_lock_init(&eth->page_lock);
 	spin_lock_init(&eth->tx_irq_lock);
+	mtk_qos_init(eth);
 	spin_lock_init(&eth->rx_irq_lock);
 	spin_lock_init(&eth->dim_lock);
 

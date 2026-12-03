@@ -26,6 +26,8 @@
 #include <linux/debugfs.h>
 #include <linux/of_mdio.h>
 #include <linux/of_address.h>
+#include <linux/pkt_sched.h>
+#include <net/dsa.h>
 
 #include "mtk_eth_soc.h"
 #include "mtk_eth_dbg.h"
@@ -95,7 +97,7 @@ static ssize_t qdma_sched_show(struct file *file, char __user *user_buf,
 	for (i = 0; i < MTK_QDMA_NUM_QUEUES; i++) {
 		mtk_w32(eth, (i / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
 		sch_reg = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
-				       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+				       (i % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
 		if (mtk_is_netsys_v2_or_greater(eth))
 			scheduler = FIELD_GET(MTK_QTX_SCH_TX_SEL_V2, sch_reg);
 		else
@@ -280,9 +282,8 @@ static ssize_t qdma_queue_write(struct file *file, const char __user *buf,
 	int resv;
 	int scheduler;
 	size_t size;
-	u32 qtx_sch = 0, qtx_cfg = 0;
+	u32 qtx_sch, qtx_cfg, sel;
 
-	mtk_w32(eth, (id / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
 	if (length >= sizeof(line))
 		return -EINVAL;
 
@@ -294,6 +295,16 @@ static ssize_t qdma_queue_write(struct file *file, const char __user *buf,
 		return -EFAULT;
 
 	line[length] = '\0';
+
+	if (scheduler < 0 ||
+	    scheduler >= (mtk_is_netsys_v2_or_greater(eth) ? 4 : 2) ||
+	    weight < 0 || weight > FIELD_MAX(MTK_QTX_SCH_MAX_RATE_WEIGHT) ||
+	    resv < 0 || resv > FIELD_MAX(MTK_QTX_CFG_SW_RESV))
+		return -EINVAL;
+
+	/* mtk_set_queue_speed() never caps a queue with weight 0 */
+	if (max_enable && !weight)
+		return -EINVAL;
 
 	if (mtk_is_netsys_v2_or_greater(eth)) {
 		if (max_rate > 10000000 || max_rate < 0 ||
@@ -314,6 +325,20 @@ static ssize_t qdma_queue_write(struct file *file, const char __user *buf,
 		min_rate /= 10;
 		min_exp++;
 	}
+
+	/* Only the fields this file sets are replaced: the driver also keeps
+	 * the leaky bucket size (and on v1 its enable) in this register, and
+	 * a rate limited queue with no bucket stops and hangs the QDMA.
+	 */
+	mtk_w32(eth, (id / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
+	qtx_sch = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
+			       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+	sel = mtk_is_netsys_v2_or_greater(eth) ? MTK_QTX_SCH_TX_SEL_V2 :
+						 MTK_QTX_SCH_TX_SEL;
+	qtx_sch &= ~(sel | MTK_QTX_SCH_MIN_RATE_EN |
+		     MTK_QTX_SCH_MIN_RATE_MAN | MTK_QTX_SCH_MIN_RATE_EXP |
+		     MTK_QTX_SCH_MAX_RATE_EN | MTK_QTX_SCH_MAX_RATE_WEIGHT |
+		     MTK_QTX_SCH_MAX_RATE_MAN | MTK_QTX_SCH_MAX_RATE_EXP);
 
 	if (mtk_is_netsys_v2_or_greater(eth))
 		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_TX_SEL_V2, scheduler);
@@ -809,6 +834,259 @@ static int mtketh_napi_show(struct seq_file *m, void *private)
 }
 DEFINE_SHOW_ATTRIBUTE(mtketh_napi);
 
+/* QDMA shaping and priority queues: see mtk_qos_* in mtk_eth_soc.c. The
+ * reads below go to QTX_SCH and the scheduler rate directly, without the
+ * MIB view qdma_txqN switches to.
+ */
+static u64 mtketh_qos_kbps(u32 man, u32 exp)
+{
+	u64 v = man;
+
+	while (exp--)
+		v *= 10;
+	return v;
+}
+
+static int mtketh_qos_parse_prio(const char *s, u32 *prio)
+{
+	u32 maj, min;
+
+	if (strchr(s, ':')) {
+		if (sscanf(s, "%x:%x", &maj, &min) != 2 || maj > 0xffff ||
+		    min > 0xffff)
+			return -EINVAL;
+		*prio = TC_H_MAKE(maj << 16, min);
+		return 0;
+	}
+	return kstrtou32(s, 0, prio);
+}
+
+static int mtketh_qos_sched_show(struct seq_file *m, void *private)
+{
+	struct mtk_eth *eth = m->private;
+	u32 f, sch;
+	int s, q;
+
+	if (!mtk_qos_supported(eth)) {
+		seq_puts(m, "not supported on this SoC\n");
+		return 0;
+	}
+
+	mutex_lock(&eth->qos.lock);
+	for (s = 0; s < MTK_QOS_SCHED_NUM; s++) {
+		f = mtk_qos_read_sch(eth, s);
+		seq_printf(m, "sched %d: %s, rate ", s,
+			   (f & MTK_QDMA_TX_SCH_MAX_WFQ) ? "wfq" : "sp");
+		if (f & MTK_QDMA_TX_SCH_RATE_EN)
+			seq_printf(m, "%llu kbit/s",
+				   mtketh_qos_kbps(FIELD_GET(MTK_QDMA_TX_SCH_RATE_MAN, f),
+						   FIELD_GET(MTK_QDMA_TX_SCH_RATE_EXP, f)));
+		else
+			seq_puts(m, "off");
+		seq_puts(m, ", queues");
+		for (q = 0; q < MTK_QDMA_NUM_QUEUES; q++) {
+			sch = mtk_qos_read_queue(eth, q);
+			if (FIELD_GET(MTK_QTX_SCH_TX_SEL_V2, sch) == s)
+				seq_printf(m, " %d", q);
+		}
+		seq_putc(m, '\n');
+	}
+	mtk_w32(eth, 0, eth->soc->reg_map->qdma.page);
+	mutex_unlock(&eth->qos.lock);
+	return 0;
+}
+
+static ssize_t mtketh_qos_sched_write(struct file *file, const char __user *ubuf,
+				      size_t count, loff_t *ppos)
+{
+	struct mtk_eth *eth = ((struct seq_file *)file->private_data)->private;
+	char buf[64], mode[8];
+	u32 kbps;
+	int s, err;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+
+	if (sscanf(buf, "%d %7s %u", &s, mode, &kbps) != 3 ||
+	    (strcmp(mode, "wfq") && strcmp(mode, "sp")))
+		return -EINVAL;
+
+	err = mtk_qos_set_sched(eth, s, !strcmp(mode, "wfq"), kbps);
+	return err ? err : count;
+}
+
+static int mtketh_qos_sched_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, mtketh_qos_sched_show, inode->i_private);
+}
+
+static const struct file_operations mtketh_qos_sched_fops = {
+	.open = mtketh_qos_sched_open,
+	.read = seq_read,
+	.write = mtketh_qos_sched_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static int mtketh_qos_queue_show(struct seq_file *m, void *private)
+{
+	struct mtk_eth *eth = m->private;
+	u32 ports, v;
+	int q;
+
+	if (!mtk_qos_supported(eth)) {
+		seq_puts(m, "not supported on this SoC\n");
+		return 0;
+	}
+
+	mutex_lock(&eth->qos.lock);
+	ports = mtk_qos_port_queues(eth);
+	seq_puts(m, "queue  use    sched  min kbit/s    max kbit/s    weight\n");
+	for (q = 0; q < MTK_QDMA_NUM_QUEUES; q++) {
+		v = mtk_qos_read_queue(eth, q);
+		seq_printf(m, "%5d  %-5s  %5lu  ", q,
+			   (ports & BIT(q)) ? "port" :
+			   (eth->qos.queues & BIT(q)) ? "qos" : "-",
+			   FIELD_GET(MTK_QTX_SCH_TX_SEL_V2, v));
+		if (v & MTK_QTX_SCH_MIN_RATE_EN)
+			seq_printf(m, "%10llu    ",
+				   mtketh_qos_kbps(FIELD_GET(MTK_QTX_SCH_MIN_RATE_MAN, v),
+						   FIELD_GET(MTK_QTX_SCH_MIN_RATE_EXP, v)));
+		else
+			seq_printf(m, "%10s    ", "off");
+		if (v & MTK_QTX_SCH_MAX_RATE_EN)
+			seq_printf(m, "%10llu    ",
+				   mtketh_qos_kbps(FIELD_GET(MTK_QTX_SCH_MAX_RATE_MAN, v),
+						   FIELD_GET(MTK_QTX_SCH_MAX_RATE_EXP, v)));
+		else
+			seq_printf(m, "%10s    ", "off");
+		seq_printf(m, "%6lu\n", FIELD_GET(MTK_QTX_SCH_MAX_RATE_WEIGHT, v));
+	}
+	mtk_w32(eth, 0, eth->soc->reg_map->qdma.page);
+	mutex_unlock(&eth->qos.lock);
+	return 0;
+}
+
+static ssize_t mtketh_qos_queue_write(struct file *file, const char __user *ubuf,
+				      size_t count, loff_t *ppos)
+{
+	struct mtk_eth *eth = ((struct seq_file *)file->private_data)->private;
+	u32 min_kbps, max_kbps, weight;
+	char buf[64], word[8];
+	int q, s, err;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+
+	if (sscanf(buf, "%d %7s", &q, word) == 2 && !strcmp(word, "off"))
+		err = mtk_qos_clear_queue(eth, q);
+	else if (sscanf(buf, "%d %d %u %u %u", &q, &s, &min_kbps, &max_kbps,
+			&weight) == 5)
+		err = mtk_qos_set_queue(eth, q, s, min_kbps, max_kbps, weight);
+	else
+		err = -EINVAL;
+
+	return err ? err : count;
+}
+
+static int mtketh_qos_queue_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, mtketh_qos_queue_show, inode->i_private);
+}
+
+static const struct file_operations mtketh_qos_queue_fops = {
+	.open = mtketh_qos_queue_open,
+	.read = seq_read,
+	.write = mtketh_qos_queue_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static int mtketh_qos_map_show(struct seq_file *m, void *private)
+{
+	struct mtk_eth *eth = m->private;
+	struct mtk_qos_map *map;
+	int i, j;
+
+	mutex_lock(&eth->qos.lock);
+	for (i = 0; i < MTK_MAX_DEVS; i++) {
+		if (!eth->netdev[i] || netdev_uses_dsa(eth->netdev[i]))
+			continue;
+		map = &eth->qos.map[i];
+		seq_printf(m, "%s: default ", netdev_name(eth->netdev[i]));
+		if (map->def >= 0)
+			seq_printf(m, "queue %d", map->def);
+		else
+			seq_printf(m, "own queue %d", i);
+		for (j = 0; j < MTK_QOS_PRIO_NUM; j++)
+			if (map->queue[j] >= 0)
+				seq_printf(m, ", priority %x:%x queue %d",
+					   TC_H_MAJ(map->prio[j]) >> 16,
+					   TC_H_MIN(map->prio[j]), map->queue[j]);
+		seq_putc(m, '\n');
+	}
+	mutex_unlock(&eth->qos.lock);
+	return 0;
+}
+
+static ssize_t mtketh_qos_map_write(struct file *file, const char __user *ubuf,
+				    size_t count, loff_t *ppos)
+{
+	struct mtk_eth *eth = ((struct seq_file *)file->private_data)->private;
+	char buf[96], name[IFNAMSIZ], key[24], target[8];
+	struct net_device *dev;
+	bool def;
+	u32 prio = 0;
+	int q, err;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+
+	if (sscanf(buf, "%15s %23s %7s", name, key, target) != 3)
+		return -EINVAL;
+
+	def = !strcmp(key, "default");
+	if (!def) {
+		err = mtketh_qos_parse_prio(key, &prio);
+		if (err)
+			return err;
+	}
+	if (!strcmp(target, "off"))
+		q = -1;
+	else if (kstrtoint(target, 0, &q) || q < 0)
+		return -EINVAL;
+
+	dev = dev_get_by_name(&init_net, name);
+	if (!dev)
+		return -ENODEV;
+	err = mtk_qos_set_map(eth, dev, def, prio, q);
+	dev_put(dev);
+
+	return err ? err : count;
+}
+
+static int mtketh_qos_map_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, mtketh_qos_map_show, inode->i_private);
+}
+
+static const struct file_operations mtketh_qos_map_fops = {
+	.open = mtketh_qos_map_open,
+	.read = seq_read,
+	.write = mtketh_qos_map_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 int mtketh_debugfs_init(struct mtk_eth *eth)
 {
 	char name[16];
@@ -830,6 +1108,12 @@ int mtketh_debugfs_init(struct mtk_eth *eth)
 				   eth_debug.root, eth, &fops_napi_threaded);
 	debugfs_create_file("napi", 0400, eth_debug.root, eth,
 			    &mtketh_napi_fops);
+	debugfs_create_file("qos_sched", 0600, eth_debug.root, eth,
+			    &mtketh_qos_sched_fops);
+	debugfs_create_file("qos_queue", 0600, eth_debug.root, eth,
+			    &mtketh_qos_queue_fops);
+	debugfs_create_file("qos_map", 0600, eth_debug.root, eth,
+			    &mtketh_qos_map_fops);
 	if (mt7530_exist(eth)) {
 		debugfs_create_file("mt7530sw_regs", 0444,
 				    eth_debug.root, eth,
