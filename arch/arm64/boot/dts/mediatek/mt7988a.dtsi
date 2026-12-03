@@ -5,6 +5,7 @@
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/pinctrl/mt65xx.h>
 #include <dt-bindings/reset/mediatek,mt7988-resets.h>
+#include <dt-bindings/thermal/mediatek,lvts-thermal.h>
 
 / {
 	compatible = "mediatek,mt7988a";
@@ -1227,7 +1228,7 @@
 		cpu_thermal: cpu-thermal {
 			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
-			thermal-sensors = <&lvts 0>;
+			thermal-sensors = <&lvts MT7988_CPU_0>;
 			trips {
 				cpu_trip_crit: crit {
 					temperature = <125000>;
@@ -1235,6 +1236,34 @@
 					type = "critical";
 				};
 			};
+		};
+
+		cpu1_thermal: cpu1-thermal {
+			thermal-sensors = <&lvts MT7988_CPU_1>;
+		};
+
+		eth2p5g0_thermal: eth2p5g0-thermal {
+			thermal-sensors = <&lvts MT7988_ETH2P5G_0>;
+		};
+
+		eth2p5g1_thermal: eth2p5g1-thermal {
+			thermal-sensors = <&lvts MT7988_ETH2P5G_1>;
+		};
+
+		tops0_thermal: tops0-thermal {
+			thermal-sensors = <&lvts MT7988_TOPS_0>;
+		};
+
+		tops1_thermal: tops1-thermal {
+			thermal-sensors = <&lvts MT7988_TOPS_1>;
+		};
+
+		ethwarp0_thermal: ethwarp0-thermal {
+			thermal-sensors = <&lvts MT7988_ETHWARP_0>;
+		};
+
+		ethwarp1_thermal: ethwarp1-thermal {
+			thermal-sensors = <&lvts MT7988_ETHWARP_1>;
 		};
 	};
 
