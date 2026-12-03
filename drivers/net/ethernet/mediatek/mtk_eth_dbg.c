@@ -95,7 +95,7 @@ static ssize_t qdma_sched_show(struct file *file, char __user *user_buf,
 	for (i = 0; i < MTK_QDMA_NUM_QUEUES; i++) {
 		mtk_w32(eth, (i / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
 		sch_reg = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
-				       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+				       (i % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
 		if (mtk_is_netsys_v2_or_greater(eth))
 			scheduler = FIELD_GET(MTK_QTX_SCH_TX_SEL_V2, sch_reg);
 		else
