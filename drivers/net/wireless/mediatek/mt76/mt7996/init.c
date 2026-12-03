@@ -1254,8 +1254,15 @@ static int mt7996_variant_type_init(struct mt7996_dev *dev)
 
 	dev->var.type = var_type;
 	dev->var.strap = val;
-	dev_info(dev->mt76.dev, "variant type %u, pad gpio 0x%08x\n",
-		 var_type, val);
+	/* The pin mux shows whether the pads still have the functions the
+	 * firmware gave them, i.e. whether the pad levels are strap levels.
+	 */
+	dev_info(dev->mt76.dev,
+		 "variant type %u, pad gpio 0x%08x, pinmux 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x\n",
+		 var_type, val, mt76_rr(dev, MT_CBTOP_PINMUX_320),
+		 mt76_rr(dev, MT_CBTOP_PINMUX(0)), mt76_rr(dev, MT_CBTOP_PINMUX(1)),
+		 mt76_rr(dev, MT_CBTOP_PINMUX(2)), mt76_rr(dev, MT_CBTOP_PINMUX(3)),
+		 mt76_rr(dev, MT_CBTOP_PINMUX(4)));
 	return 0;
 }
 

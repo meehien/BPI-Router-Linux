@@ -781,6 +781,11 @@ enum offs_rev {
 #define MT_ADIE_CHIP_ID_MASK			GENMASK(31, 16)
 
 #define MT_PAD_GPIO				0x700056f0
+/* CBTOP pin mux, written by the ROM patch at start-up (0x11111100 and
+ * 0x11111111 after it ran)
+ */
+#define MT_CBTOP_PINMUX_320			0x70005320
+#define MT_CBTOP_PINMUX(_n)			(0x70005340 + (_n) * 0x10)
 #define MT_PAD_GPIO_ADIE_COMB			GENMASK(16, 15)
 #define MT_PAD_GPIO_2ADIE_TBTC			BIT(19)
 /* for mt7992 */
