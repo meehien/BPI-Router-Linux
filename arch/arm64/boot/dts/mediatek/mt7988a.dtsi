@@ -6,6 +6,7 @@
 #include <dt-bindings/pinctrl/mt65xx.h>
 #include <dt-bindings/reset/mediatek,mt7988-resets.h>
 #include <dt-bindings/thermal/mediatek,lvts-thermal.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	compatible = "mediatek,mt7988a";
@@ -58,6 +59,7 @@
 			nvmem-cells = <&cpufreq_calibration>;
 			nvmem-cell-names = "calibration-data";
 			mediatek,cci = <&cci>;
+			#cooling-cells = <2>;
 		};
 
 		cpu1: cpu@1 {
@@ -72,6 +74,7 @@
 			nvmem-cells = <&cpufreq_calibration>;
 			nvmem-cell-names = "calibration-data";
 			mediatek,cci = <&cci>;
+			#cooling-cells = <2>;
 		};
 
 		cpu2: cpu@2 {
@@ -86,6 +89,7 @@
 			nvmem-cells = <&cpufreq_calibration>;
 			nvmem-cell-names = "calibration-data";
 			mediatek,cci = <&cci>;
+			#cooling-cells = <2>;
 		};
 
 		cpu3: cpu@3 {
@@ -100,6 +104,7 @@
 			nvmem-cells = <&cpufreq_calibration>;
 			nvmem-cell-names = "calibration-data";
 			mediatek,cci = <&cci>;
+			#cooling-cells = <2>;
 		};
 
 		cluster0_opp: opp-table-0 {
@@ -1230,10 +1235,26 @@
 			polling-delay = <1000>;
 			thermal-sensors = <&lvts MT7988_CPU_0>;
 			trips {
+				cpu_trip_passive: passive {
+					temperature = <95000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+
 				cpu_trip_crit: crit {
 					temperature = <125000>;
 					hysteresis = <2000>;
 					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-cpu-passive {
+					trip = <&cpu_trip_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
