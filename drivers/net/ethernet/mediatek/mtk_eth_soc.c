@@ -6312,11 +6312,16 @@ static u16 mtk_select_queue(struct net_device *dev, struct sk_buff *skb,
 {
 	struct mtk_mac *mac = netdev_priv(dev);
 	unsigned int queue = 0;
+	int q;
 
-	if (netdev_uses_dsa(dev))
+	if (netdev_uses_dsa(dev)) {
 		queue = skb_get_queue_mapping(skb) + 3;
-	else
+	} else {
 		queue = mac->id;
+		q = mtk_qos_lookup(mac->hw, mac->id, skb->priority);
+		if (q >= 0)
+			queue = q;
+	}
 
 	if (queue >= dev->num_tx_queues)
 		queue = 0;
