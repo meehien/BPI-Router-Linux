@@ -86,6 +86,7 @@ static const struct mtk_reg_map mtk_reg_map = {
 	},
 	.qdma = {
 		.qtx_cfg	= 0x1800,
+		.page		= 0x19f0,
 		.qtx_sch	= 0x1804,
 		.rx_ptr		= 0x1900,
 		.rx_cnt_cfg	= 0x1904,
@@ -164,6 +165,7 @@ static const struct mtk_reg_map mt7986_reg_map = {
 	},
 	.qdma = {
 		.qtx_cfg	= 0x4400,
+		.page		= 0x45f0,
 		.qtx_sch	= 0x4404,
 		.rx_ptr		= 0x4500,
 		.rx_cnt_cfg	= 0x4504,
@@ -231,6 +233,7 @@ static const struct mtk_reg_map mt7988_reg_map = {
 	},
 	.qdma = {
 		.qtx_cfg	= 0x4400,
+		.page		= 0x45f0,
 		.qtx_sch	= 0x4404,
 		.rx_ptr		= 0x4500,
 		.rx_cnt_cfg	= 0x4504,
