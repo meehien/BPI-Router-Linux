@@ -1556,6 +1556,35 @@ struct mtk_soc_data {
  * @soc:		Holding specific data among various SoCs
  */
 
+#define MTK_QOS_SCHED_NUM	4
+#define MTK_QOS_PRIO_NUM	8
+
+/* struct mtk_qos_map -	where a GMAC's traffic goes in the QDMA
+ * @prio:		skb priorities with a queue of their own
+ * @queue:		their queues, -1 for an unused entry
+ * @def:		queue for everything else, -1 for the GMAC's own
+ */
+struct mtk_qos_map {
+	u32	prio[MTK_QOS_PRIO_NUM];
+	s8	queue[MTK_QOS_PRIO_NUM];
+	s8	def;
+};
+
+/* struct mtk_qos -	QDMA queues and schedulers set up in debugfs (qos_*)
+ * @lock:		serialises the setup
+ * @queues:		queues set up, their QTX_SCH in @qtx_sch
+ * @scheds:		schedulers with a rate, their 16 bit field in @sch
+ * @map:		per GMAC (mac id) priority to queue map
+ */
+struct mtk_qos {
+	struct mutex		lock;	/* serialises the setup */
+	u16			queues;
+	u32			qtx_sch[MTK_QDMA_NUM_QUEUES];
+	u8			scheds;
+	u16			sch[MTK_QOS_SCHED_NUM];
+	struct mtk_qos_map	map[MTK_MAX_DEVS];
+};
+
 struct mtk_eth {
 	struct device			*dev;
 	struct device			*dma_dev;
@@ -1567,6 +1596,7 @@ struct mtk_eth {
 	struct net_device		*dummy_dev;
 	struct net_device		*netdev[MTK_MAX_DEVS];
 	struct mtk_mac			*mac[MTK_MAX_DEVS];
+	struct mtk_qos			qos;
 	int				irq_fe[MTK_FE_IRQ_NUM];
 	int				irq_pdma[MTK_PDMA_IRQ_NUM];
 	u32				msg_enable;
@@ -1819,5 +1849,18 @@ int mtk_flow_offload_cmd(struct mtk_eth *eth, struct flow_cls_offload *cls,
 void mtk_flow_offload_cleanup(struct mtk_eth *eth, struct list_head *list);
 void mtk_eth_set_dma_device(struct mtk_eth *eth, struct device *dma_dev);
 
+
+bool mtk_qos_supported(struct mtk_eth *eth);
+int mtk_qos_lookup(struct mtk_eth *eth, int id, u32 prio);
+int mtk_qos_dev_queue(struct mtk_eth *eth, struct net_device *dev, u32 prio);
+u32 mtk_qos_port_queues(struct mtk_eth *eth);
+int mtk_qos_set_queue(struct mtk_eth *eth, int q, int sched, u32 min_kbps,
+		      u32 max_kbps, u32 weight);
+int mtk_qos_clear_queue(struct mtk_eth *eth, int q);
+int mtk_qos_set_sched(struct mtk_eth *eth, int sched, bool wfq, u32 kbps);
+int mtk_qos_set_map(struct mtk_eth *eth, struct net_device *dev, bool def,
+		    u32 prio, int q);
+u32 mtk_qos_read_sch(struct mtk_eth *eth, int sched);
+u32 mtk_qos_read_queue(struct mtk_eth *eth, int q);
 
 #endif /* MTK_ETH_H */
