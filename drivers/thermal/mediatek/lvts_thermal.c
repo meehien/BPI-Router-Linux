@@ -63,11 +63,6 @@
 #define LVTS_PROTTC(__base)		(__base + 0x00CC)
 #define LVTS_CLKEN(__base)		(__base + 0x00E4)
 
-#define LVTS_PERIOD_UNIT			0
-#define LVTS_GROUP_INTERVAL			0
-#define LVTS_FILTER_INTERVAL		0
-#define LVTS_SENSOR_INTERVAL		0
-#define LVTS_HW_FILTER				0x0
 #define LVTS_TSSEL_CONF				0x13121110
 #define LVTS_CALSCALE_CONF			0x300
 
@@ -100,7 +95,11 @@
 #define LVTS_MSR_OFFSET_MT8196		-984
 
 #define LVTS_MSR_READ_TIMEOUT_US	400
-#define LVTS_MSR_READ_WAIT_US		(LVTS_MSR_READ_TIMEOUT_US / 2)
+
+/* MSRCTL1 bits 10, 7 and 0: state of the bus to the sensing devices, 0 = idle */
+#define LVTS_BUS_STATUS			(BIT(10) | BIT(7) | BIT(0))
+#define LVTS_DEVICE_ACCESS_START	BIT(24)
+#define LVTS_BUS_IDLE_TIMEOUT_US	200
 
 #define LVTS_MINIMUM_THRESHOLD		20000
 
@@ -160,6 +159,14 @@ struct lvts_data {
 	int gt_calib_bit_offset;
 	unsigned int def_calibration;
 	u16 msr_offset;
+	bool bus_status;	/* MSRCTL1 shows when a configuration command is done */
+	/* sampling in MSRCTL0, MONCTL1 and MONCTL2, left at 0 unless set */
+	u8 hw_filter;
+	u16 period_unit;
+	u16 group_interval;
+	u16 filter_interval;
+	u16 sensor_interval;
+	int hw_reset_temp;	/* millicelsius, 0: no hardware thermal reset */
 };
 
 struct lvts_sensor {
@@ -178,6 +185,7 @@ struct lvts_ctrl {
 	u32 calibration[LVTS_SENSOR_MAX];
 	u8 valid_sensor_mask;
 	int mode;
+	u32 msr_timeout_us;	/* 0: LVTS_MSR_READ_TIMEOUT_US */
 	void __iomem *base;
 	int low_thresh;
 	int high_thresh;
@@ -344,6 +352,7 @@ static int lvts_get_temp(struct thermal_zone_device *tz, int *temp)
 	struct lvts_ctrl *lvts_ctrl = container_of(lvts_sensor, struct lvts_ctrl,
 						   sensors[lvts_sensor->id]);
 	const struct lvts_data *lvts_data = lvts_ctrl->lvts_data;
+	u32 timeout = lvts_ctrl->msr_timeout_us ?: LVTS_MSR_READ_TIMEOUT_US;
 	void __iomem *msr = lvts_sensor->msr;
 	u32 value;
 	int rc;
@@ -360,7 +369,7 @@ static int lvts_get_temp(struct thermal_zone_device *tz, int *temp)
 	 * 15-0	: Raw temperature
 	 */
 	rc = readl_poll_timeout(msr, value, value & BIT(16),
-				LVTS_MSR_READ_WAIT_US, LVTS_MSR_READ_TIMEOUT_US);
+				timeout / 2, timeout);
 
 	/*
 	 * As the thermal zone temperature will read before the
@@ -1031,21 +1040,54 @@ static void lvts_ctrl_monitor_enable(struct device *dev, struct lvts_ctrl *lvts_
  * each write in the configuration register must be separated by a
  * delay of 2 us.
  */
-static void lvts_write_config(struct lvts_ctrl *lvts_ctrl, const u32 *cmds, int nr_cmds)
+static int lvts_write_config(struct device *dev, struct lvts_ctrl *lvts_ctrl,
+			     const u32 *cmds, int nr_cmds)
 {
-	int i;
+	u32 value;
+	int i, ret;
 
 	/*
-	 * Configuration register
+	 * Configuration register: each command goes out to the sensing devices
+	 * over the sensor bus. A command written while the previous one is still
+	 * on the bus is lost, and the sensing device then stays half configured
+	 * until the next boot, with readings that are valid but on a wrong scale.
+	 * Where the controller shows the bus state, wait until it has cleared
+	 * DEVICE_ACCESS_START, which it does when the access transaction is
+	 * done, and then until the bus is idle.
 	 */
 	for (i = 0; i < nr_cmds; i++) {
 		writel(cmds[i], LVTS_CONFIG(lvts_ctrl->base));
-		usleep_range(2, 4);
+		if (!lvts_ctrl->lvts_data->bus_status) {
+			usleep_range(2, 4);
+			continue;
+		}
+
+		ret = readl_poll_timeout(LVTS_CONFIG(lvts_ctrl->base), value,
+					 !(value & LVTS_DEVICE_ACCESS_START), 2,
+					 LVTS_BUS_IDLE_TIMEOUT_US);
+		if (ret) {
+			dev_err(dev, "sensor bus command 0x%08x not done (CONFIG 0x%08x)\n",
+				cmds[i], value);
+			return ret;
+		}
+
+		ret = readl_poll_timeout(LVTS_MSRCTL1(lvts_ctrl->base), value,
+					 !(value & LVTS_BUS_STATUS), 2,
+					 LVTS_BUS_IDLE_TIMEOUT_US);
+		if (ret) {
+			dev_err(dev, "sensor bus still busy after command 0x%08x (MSRCTL1 0x%08x)\n",
+				cmds[i], value);
+			return ret;
+		}
 	}
+
+	return 0;
 }
 
 static int lvts_irq_init(struct lvts_ctrl *lvts_ctrl)
 {
+	const struct lvts_data *lvts_data = lvts_ctrl->lvts_data;
+
 	/*
 	 * LVTS_PROTCTL : Thermal Protection Sensor Selection
 	 *
@@ -1080,6 +1122,17 @@ static int lvts_irq_init(struct lvts_ctrl *lvts_ctrl)
 	 * register, except we set the bits to enable the interrupt.
 	 */
 	writel(0, LVTS_MONINT(lvts_ctrl->base));
+
+	/*
+	 * Hardware thermal reset: stage 3 on the highest of the four sensors with
+	 * PROTCTL strategy 01, so the chip resets at that temperature even if
+	 * nothing reads the sensors any more.
+	 */
+	if (lvts_data->hw_reset_temp) {
+		writel(BIT(16), LVTS_PROTCTL(lvts_ctrl->base));
+		writel(lvts_temp_to_raw(lvts_data->hw_reset_temp, lvts_data),
+		       LVTS_PROTTC(lvts_ctrl->base));
+	}
 
 	return 0;
 }
@@ -1116,8 +1169,11 @@ static int lvts_ctrl_connect(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 {
 	const struct lvts_data *lvts_data = lvts_ctrl->lvts_data;
 	u32 id;
+	int ret;
 
-	lvts_write_config(lvts_ctrl, lvts_data->conn_cmd, lvts_data->num_conn_cmd);
+	ret = lvts_write_config(dev, lvts_ctrl, lvts_data->conn_cmd, lvts_data->num_conn_cmd);
+	if (ret)
+		return ret;
 
 	/*
 	 * LVTS_ID : Get ID and status of the thermal controller
@@ -1127,7 +1183,15 @@ static int lvts_ctrl_connect(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 	 * 0-5	: thermal controller id
 	 *   7	: thermal controller connection is valid
 	 */
-	id = readl(LVTS_ID(lvts_ctrl->base));
+	if (lvts_data->bus_status) {
+		ret = readl_poll_timeout(LVTS_ID(lvts_ctrl->base), id, id & BIT(7),
+					 2, LVTS_BUS_IDLE_TIMEOUT_US);
+		if (ret)
+			dev_err(dev,
+				"no valid connection to the sensing devices (ID 0x%08x)\n", id);
+	} else {
+		id = readl(LVTS_ID(lvts_ctrl->base));
+	}
 	if (!(id & BIT(7)))
 		return -EIO;
 
@@ -1138,9 +1202,7 @@ static int lvts_ctrl_initialize(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 {
 	const struct lvts_data *lvts_data = lvts_ctrl->lvts_data;
 
-	lvts_write_config(lvts_ctrl, lvts_data->init_cmd, lvts_data->num_init_cmd);
-
-	return 0;
+	return lvts_write_config(dev, lvts_ctrl, lvts_data->init_cmd, lvts_data->num_init_cmd);
 }
 
 static int lvts_ctrl_calibrate(struct device *dev, struct lvts_ctrl *lvts_ctrl)
@@ -1177,6 +1239,43 @@ static int lvts_ctrl_calibrate(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 	return 0;
 }
 
+/*
+ * A new reading sets the valid bit of the measurement register and reading
+ * the register clears it, so a read waits for the next reading of its
+ * sensor. With the sampling programmed in MSRCTL0, MONCTL1 and MONCTL2 the
+ * controller goes through all its sensors once per round:
+ *
+ *   round = unit * (sensors * (samples * filter + sensor) + group)
+ *   unit  = period_unit * 256 / 26 MHz
+ *
+ * Wait for two rounds, or LVTS_MSR_READ_TIMEOUT_US when the sampling is
+ * left at its defaults.
+ */
+static u32 lvts_msr_timeout_us(const struct lvts_ctrl *lvts_ctrl)
+{
+	static const u8 samples[] = { 1, 2, 4, 6, 10, 18 };
+	const struct lvts_data *lvts_data = lvts_ctrl->lvts_data;
+	unsigned int nr_sensors = hweight8(lvts_ctrl->valid_sensor_mask);
+	u64 unit_ns, round;
+
+	if (!lvts_data->period_unit ||
+	    lvts_data->hw_filter >= ARRAY_SIZE(samples))
+		return 0;
+
+	if (!nr_sensors)
+		nr_sensors = LVTS_SENSOR_MAX;
+
+	unit_ns = div_u64((u64)lvts_data->period_unit * 256 * NSEC_PER_SEC,
+			  26000000);
+	round = (u64)nr_sensors * (samples[lvts_data->hw_filter] *
+				   max_t(u16, lvts_data->filter_interval, 1) +
+				   lvts_data->sensor_interval) +
+		lvts_data->group_interval;
+
+	return max_t(u32, DIV_ROUND_UP_ULL(2 * round * unit_ns, NSEC_PER_USEC),
+		     LVTS_MSR_READ_TIMEOUT_US);
+}
+
 static int lvts_ctrl_configure(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 {
 	u32 value;
@@ -1197,8 +1296,7 @@ static int lvts_ctrl_configure(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 	/*
 	 * LVTS_CALSCALE : ADC voltage round
 	 */
-	value = 0x300;
-	value = LVTS_CALSCALE_CONF;
+	writel(LVTS_CALSCALE_CONF, LVTS_CALSCALE(lvts_ctrl->base));
 
 	/*
 	 * LVTS_MSRCTL0 : Sensor filtering strategy
@@ -1219,9 +1317,11 @@ static int lvts_ctrl_configure(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 	 * 6-8  : Sensor2 filter
 	 * 9-11 : Sensor3 filter
 	 */
-	value = LVTS_HW_FILTER << 9 |  LVTS_HW_FILTER << 6 |
-			LVTS_HW_FILTER << 3 | LVTS_HW_FILTER;
+	value = lvts_ctrl->lvts_data->hw_filter;
+	value |= value << 9 | value << 6 | value << 3;
 	writel(value, LVTS_MSRCTL0(lvts_ctrl->base));
+
+	lvts_ctrl->msr_timeout_us = lvts_msr_timeout_us(lvts_ctrl);
 
 	/*
 	 * LVTS_MONCTL1 : Period unit and group interval configuration
@@ -1263,7 +1363,8 @@ static int lvts_ctrl_configure(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 	 *       9 - 0  : Period unit
 	 *
 	 */
-	value = LVTS_GROUP_INTERVAL << 20 | LVTS_PERIOD_UNIT;
+	value = lvts_ctrl->lvts_data->group_interval << 20 |
+		lvts_ctrl->lvts_data->period_unit;
 	writel(value, LVTS_MONCTL1(lvts_ctrl->base));
 
 	/*
@@ -1276,7 +1377,8 @@ static int lvts_ctrl_configure(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 	 *       9-0  : Interval unit in PERIOD_UNIT between each sensor
 	 *
 	 */
-	value = LVTS_FILTER_INTERVAL << 16 | LVTS_SENSOR_INTERVAL;
+	value = lvts_ctrl->lvts_data->filter_interval << 16 |
+		lvts_ctrl->lvts_data->sensor_interval;
 	writel(value, LVTS_MONCTL2(lvts_ctrl->base));
 
 	return lvts_irq_init(lvts_ctrl);
@@ -1550,6 +1652,7 @@ static const struct lvts_ctrl_data mt7988_lvts_ap_data_ctrl[] = {
 		},
 		VALID_SENSOR_MAP(1, 1, 1, 1),
 		.offset = 0x0,
+		.mode = LVTS_MSR_FILTERED_MODE,
 	},
 	{
 		.lvts_sensor = {
@@ -1564,6 +1667,7 @@ static const struct lvts_ctrl_data mt7988_lvts_ap_data_ctrl[] = {
 		},
 		VALID_SENSOR_MAP(1, 1, 1, 1),
 		.offset = 0x100,
+		.mode = LVTS_MSR_FILTERED_MODE,
 	}
 };
 
@@ -2039,6 +2143,7 @@ static const struct lvts_data mt7987_lvts_ap_data = {
 	.temp_offset	= LVTS_COEFF_B_MT7987,
 	.gt_calib_bit_offset = 32,
 	.def_calibration = 19380,
+	.bus_status	= true,
 };
 
 static const struct lvts_data mt7988_lvts_ap_data = {
@@ -2053,6 +2158,14 @@ static const struct lvts_data mt7988_lvts_ap_data = {
 	.gt_calib_bit_offset = 24,
 	.num_cal_offsets = LVTS_NUM_CAL_OFFSETS_MT7988,
 	.ops = &lvts_platform_ops_mt7988,
+	.bus_status	= true,
+	/* MediaTek's MT798x values: 18 samples, the middle 16 averaged */
+	.hw_filter	= 0x5,
+	.period_unit	= 12,
+	.group_interval	= 1,
+	.filter_interval = 1,
+	.sensor_interval = 1,
+	.hw_reset_temp	= 125000,
 };
 
 static const struct lvts_data mt8186_lvts_data = {

@@ -8,6 +8,7 @@
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cpumask.h>
+#include <linux/debugfs.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -16,6 +17,8 @@
 #include <linux/pm_opp.h>
 #include <linux/regulator/consumer.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/seq_file.h>
+#include <linux/string.h>
 
 struct mtk_cpufreq_corr_data {
 	unsigned int freq;
@@ -35,6 +38,13 @@ struct mtk_cpufreq_platform_data {
 	bool ccifreq_supported;
 	/* whether voltage correction via nvmem is supported */
 	bool nvmem_volt_corr;
+	/*
+	 * Lowest voltage the debugfs OPP tuning files accept; 0 leaves the
+	 * files out. The highest is tune_max_volt, or proc_max_volt if that is
+	 * 0; it is also the top of the range asked from the proc regulator.
+	 */
+	int tune_min_volt;
+	int tune_max_volt;
 };
 
 /*
@@ -72,6 +82,25 @@ struct mtk_cpu_dvfs_info {
 };
 
 static struct platform_device *cpufreq_pdev;
+static struct dentry *mtk_cpufreq_debugfs;
+
+#define MTK_CPUFREQ_TUNE_MAX_OPPS	32
+
+/*
+ * debugfs view and override of the OPP voltages of one OPP table (the CPU
+ * cluster or the CCI). Changes go through dev_pm_opp_adjust_voltage(), so
+ * the OPP notifiers apply a change to the running OPP at once. Nothing is
+ * stored: a reboot or "reset" goes back to the table as it was first read.
+ */
+struct mtk_cpufreq_tune {
+	struct device *dev;
+	int min_volt;
+	int max_volt;
+	struct mutex lock; /* serialises the table reads and writes */
+	unsigned int nr;
+	unsigned long freq[MTK_CPUFREQ_TUNE_MAX_OPPS];
+	unsigned long volt[MTK_CPUFREQ_TUNE_MAX_OPPS];
+};
 
 static LIST_HEAD(dvfs_info_list);
 
@@ -180,7 +209,8 @@ static int mtk_cpufreq_set_voltage(struct mtk_cpu_dvfs_info *info, int vproc)
 		ret = mtk_cpufreq_voltage_tracking(info, vproc);
 	else
 		ret = regulator_set_voltage(info->proc_reg, vproc,
-					    soc_data->proc_max_volt);
+					    max(soc_data->proc_max_volt,
+						soc_data->tune_max_volt));
 	if (!ret)
 		info->pre_vproc = vproc;
 
@@ -245,8 +275,9 @@ static int mtk_cpufreq_nvmem_volt_corr(struct mtk_cpu_dvfs_info *info,
 			pr_warn("force update voltage to %u\n", corr_data->vmax);
 			target_voltage = corr_data->vmax;
 		}
-		dev_pm_opp_remove(info->cpu_dev, corr_data->freq);
-		dev_pm_opp_add(info->cpu_dev, corr_data->freq, target_voltage);
+		dev_pm_opp_adjust_voltage(info->cpu_dev, corr_data->freq,
+					  target_voltage, target_voltage,
+					  target_voltage);
 		corr_data = &info->soc_data->corr_data[i + 1];
 	}
 
@@ -679,6 +710,204 @@ static void mtk_cpufreq_exit(struct cpufreq_policy *policy)
 	dev_pm_opp_free_cpufreq_table(info->cpu_dev, &policy->freq_table);
 }
 
+/* Called with t->lock held; reads the defaults once the table exists. */
+static void mtk_cpufreq_tune_snapshot(struct mtk_cpufreq_tune *t)
+{
+	struct dev_pm_opp *opp;
+	unsigned long freq = 0;
+
+	if (t->nr)
+		return;
+
+	while (t->nr < MTK_CPUFREQ_TUNE_MAX_OPPS) {
+		opp = dev_pm_opp_find_freq_ceil(t->dev, &freq);
+		if (IS_ERR(opp))
+			break;
+		t->freq[t->nr] = freq;
+		t->volt[t->nr] = dev_pm_opp_get_voltage(opp);
+		dev_pm_opp_put(opp);
+		t->nr++;
+		freq++;
+	}
+}
+
+static int mtk_cpufreq_tune_show(struct seq_file *m, void *v)
+{
+	struct mtk_cpufreq_tune *t = m->private;
+	struct dev_pm_opp *opp;
+	unsigned int i;
+
+	mutex_lock(&t->lock);
+	mtk_cpufreq_tune_snapshot(t);
+	seq_printf(m, "# %s, writes: \"<kHz> <uV>\" (%d-%d) or \"<kHz> default\", several separated by ';', or \"reset\"\n",
+		   dev_name(t->dev), t->min_volt, t->max_volt);
+	seq_puts(m, "# kHz      uV       default  flags\n");
+	for (i = 0; i < t->nr; i++) {
+		opp = dev_pm_opp_find_freq_exact(t->dev, t->freq[i], true);
+		if (IS_ERR(opp))
+			continue;
+		seq_printf(m, "%-9lu %-8lu %-8lu %s\n", t->freq[i] / 1000,
+			   dev_pm_opp_get_voltage(opp), t->volt[i],
+			   dev_pm_opp_is_turbo(opp) ? "turbo" : "-");
+		dev_pm_opp_put(opp);
+	}
+	mutex_unlock(&t->lock);
+
+	return 0;
+}
+
+static int mtk_cpufreq_tune_set(struct mtk_cpufreq_tune *t, unsigned int i,
+				unsigned long volt)
+{
+	int ret;
+
+	ret = dev_pm_opp_adjust_voltage(t->dev, t->freq[i], volt, volt, volt);
+	if (!ret)
+		dev_info(t->dev, "OPP %lu kHz: %lu uV\n", t->freq[i] / 1000, volt);
+
+	return ret;
+}
+
+/* one "<kHz> <uV>" or "<kHz> default" entry: index and voltage, or -EINVAL */
+static int mtk_cpufreq_tune_parse(struct mtk_cpufreq_tune *t, char *entry,
+				  unsigned int *idx, unsigned long *volt)
+{
+	unsigned long khz;
+	char word[8];
+	unsigned int i;
+
+	if (sscanf(entry, "%lu %7s", &khz, word) != 2)
+		return -EINVAL;
+
+	for (i = 0; i < t->nr; i++)
+		if (t->freq[i] == khz * 1000)
+			break;
+	if (i == t->nr)
+		return -EINVAL;
+
+	if (!strcmp(word, "default"))
+		*volt = t->volt[i];
+	else if (kstrtoul(word, 10, volt) ||
+		 *volt < t->min_volt || *volt > t->max_volt)
+		return -EINVAL;
+
+	*idx = i;
+	return 0;
+}
+
+/*
+ * A write is "reset" or one or more entries separated by ';' (a whole table
+ * in one write, as systemd-tmpfiles can only write a path once). All entries
+ * are checked before any is applied, so a bad one changes nothing.
+ */
+static ssize_t mtk_cpufreq_tune_write(struct file *file,
+				      const char __user *ubuf, size_t count,
+				      loff_t *ppos)
+{
+	struct mtk_cpufreq_tune *t = file_inode(file)->i_private;
+	unsigned long volt[MTK_CPUFREQ_TUNE_MAX_OPPS];
+	unsigned int idx[MTK_CPUFREQ_TUNE_MAX_OPPS];
+	unsigned int i, n = 0;
+	char *buf, *cur, *entry;
+	int ret = 0;
+
+	if (count > 1024)
+		return -EINVAL;
+	buf = memdup_user_nul(ubuf, count);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+
+	mutex_lock(&t->lock);
+	mtk_cpufreq_tune_snapshot(t);
+
+	if (sysfs_streq(buf, "reset")) {
+		for (i = 0; i < t->nr && !ret; i++)
+			ret = mtk_cpufreq_tune_set(t, i, t->volt[i]);
+		goto out;
+	}
+
+	cur = buf;
+	while ((entry = strsep(&cur, ";\n"))) {
+		entry = strim(entry);
+		if (!*entry)
+			continue;
+		if (n == ARRAY_SIZE(idx)) {
+			ret = -EINVAL;
+			goto out;
+		}
+		ret = mtk_cpufreq_tune_parse(t, entry, &idx[n], &volt[n]);
+		if (ret)
+			goto out;
+		n++;
+	}
+	if (!n) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	for (i = 0; i < n && !ret; i++)
+		ret = mtk_cpufreq_tune_set(t, idx[i], volt[i]);
+out:
+	mutex_unlock(&t->lock);
+	kfree(buf);
+
+	return ret ? ret : count;
+}
+
+static int mtk_cpufreq_tune_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, mtk_cpufreq_tune_show, inode->i_private);
+}
+
+static const struct file_operations mtk_cpufreq_tune_fops = {
+	.open = mtk_cpufreq_tune_open,
+	.read = seq_read,
+	.write = mtk_cpufreq_tune_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static void mtk_cpufreq_tune_add(struct device *pdev, struct device *dev,
+				 const char *name)
+{
+	const struct mtk_cpufreq_platform_data *soc_data = dev_get_platdata(pdev);
+	struct mtk_cpufreq_tune *t;
+
+	t = devm_kzalloc(pdev, sizeof(*t), GFP_KERNEL);
+	if (!t)
+		return;
+
+	t->dev = dev;
+	t->min_volt = soc_data->tune_min_volt;
+	t->max_volt = soc_data->tune_max_volt ?: soc_data->proc_max_volt;
+	mutex_init(&t->lock);
+	debugfs_create_file(name, 0600, mtk_cpufreq_debugfs, t,
+			    &mtk_cpufreq_tune_fops);
+}
+
+static void mtk_cpufreq_tune_init(struct device *pdev)
+{
+	const struct mtk_cpufreq_platform_data *soc_data = dev_get_platdata(pdev);
+	struct mtk_cpu_dvfs_info *info;
+	bool cci_done = false;
+	char name[16];
+
+	if (!soc_data->tune_min_volt)
+		return;
+
+	mtk_cpufreq_debugfs = debugfs_create_dir("mtk-cpufreq", NULL);
+
+	list_for_each_entry(info, &dvfs_info_list, list_head) {
+		snprintf(name, sizeof(name), "cpu%u_opp", info->opp_cpu);
+		mtk_cpufreq_tune_add(pdev, info->cpu_dev, name);
+		/* the CCI shares Vproc, so undervolting needs its table too */
+		if (soc_data->ccifreq_supported && !cci_done) {
+			mtk_cpufreq_tune_add(pdev, info->cci_dev, "cci_opp");
+			cci_done = true;
+		}
+	}
+}
+
 static struct cpufreq_driver mtk_cpufreq_driver = {
 	.flags = CPUFREQ_NEED_INITIAL_FREQ_CHECK |
 		 CPUFREQ_HAVE_GOVERNOR_PER_POLICY |
@@ -689,6 +918,7 @@ static struct cpufreq_driver mtk_cpufreq_driver = {
 	.init = mtk_cpufreq_init,
 	.exit = mtk_cpufreq_exit,
 	.register_em = cpufreq_register_em_with_opp,
+	.set_boost = cpufreq_boost_set_sw,
 	.name = "mtk-cpufreq",
 };
 
@@ -728,6 +958,8 @@ static int mtk_cpufreq_probe(struct platform_device *pdev)
 		dev_err_probe(&pdev->dev, ret, "failed to register mtk cpufreq driver\n");
 		goto release_dvfs_info_list;
 	}
+
+	mtk_cpufreq_tune_init(&pdev->dev);
 
 	return 0;
 
@@ -791,6 +1023,13 @@ static const struct mtk_cpufreq_platform_data mt7988_platform_data = {
 	.ccifreq_supported = true,
 	.nvmem_volt_corr = 1,
 	.corr_data = mt7988_volt_corr_data,
+	.tune_min_volt = 700000,
+	/*
+	 * Above MediaTek's 1.12 V, for overclocking tests only. The CCI shares
+	 * the regulator and asks for at most the same (mtk-cci-devfreq,
+	 * mt7988 data); the regulator core keeps every consumer in range.
+	 */
+	.tune_max_volt = 1200000,
 };
 
 static const struct mtk_cpufreq_platform_data mt8183_platform_data = {
@@ -874,6 +1113,7 @@ module_init(mtk_cpufreq_driver_init)
 
 static void __exit mtk_cpufreq_driver_exit(void)
 {
+	debugfs_remove_recursive(mtk_cpufreq_debugfs);
 	platform_device_unregister(cpufreq_pdev);
 	platform_driver_unregister(&mtk_cpufreq_platdrv);
 }
