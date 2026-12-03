@@ -280,9 +280,8 @@ static ssize_t qdma_queue_write(struct file *file, const char __user *buf,
 	int resv;
 	int scheduler;
 	size_t size;
-	u32 qtx_sch = 0, qtx_cfg = 0;
+	u32 qtx_sch, qtx_cfg, sel;
 
-	mtk_w32(eth, (id / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
 	if (length >= sizeof(line))
 		return -EINVAL;
 
@@ -294,6 +293,16 @@ static ssize_t qdma_queue_write(struct file *file, const char __user *buf,
 		return -EFAULT;
 
 	line[length] = '\0';
+
+	if (scheduler < 0 ||
+	    scheduler >= (mtk_is_netsys_v2_or_greater(eth) ? 4 : 2) ||
+	    weight < 0 || weight > FIELD_MAX(MTK_QTX_SCH_MAX_RATE_WEIGHT) ||
+	    resv < 0 || resv > FIELD_MAX(MTK_QTX_CFG_SW_RESV))
+		return -EINVAL;
+
+	/* mtk_set_queue_speed() never caps a queue with weight 0 */
+	if (max_enable && !weight)
+		return -EINVAL;
 
 	if (mtk_is_netsys_v2_or_greater(eth)) {
 		if (max_rate > 10000000 || max_rate < 0 ||
@@ -314,6 +323,20 @@ static ssize_t qdma_queue_write(struct file *file, const char __user *buf,
 		min_rate /= 10;
 		min_exp++;
 	}
+
+	/* Only the fields this file sets are replaced: the driver also keeps
+	 * the leaky bucket size (and on v1 its enable) in this register, and
+	 * a rate limited queue with no bucket stops and hangs the QDMA.
+	 */
+	mtk_w32(eth, (id / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
+	qtx_sch = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
+			       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+	sel = mtk_is_netsys_v2_or_greater(eth) ? MTK_QTX_SCH_TX_SEL_V2 :
+						 MTK_QTX_SCH_TX_SEL;
+	qtx_sch &= ~(sel | MTK_QTX_SCH_MIN_RATE_EN |
+		     MTK_QTX_SCH_MIN_RATE_MAN | MTK_QTX_SCH_MIN_RATE_EXP |
+		     MTK_QTX_SCH_MAX_RATE_EN | MTK_QTX_SCH_MAX_RATE_WEIGHT |
+		     MTK_QTX_SCH_MAX_RATE_MAN | MTK_QTX_SCH_MAX_RATE_EXP);
 
 	if (mtk_is_netsys_v2_or_greater(eth))
 		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_TX_SEL_V2, scheduler);
