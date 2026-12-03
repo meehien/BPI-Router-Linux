@@ -355,8 +355,9 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
 	u16 addr_type = 0;
 	u16 dsa_vid;
 	u8 l4proto = 0;
+	u32 prio = 0;
 	int err = 0;
-	int i;
+	int i, q;
 
 	if (rhashtable_lookup_fast(&eth->flow_table, &f->cookie,
 				   mtk_flow_ht_params))
@@ -450,6 +451,8 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
 			odev = act->dev;
 			break;
 		case FLOW_ACTION_PRIORITY:
+			prio = act->priority;
+			break;
 		case FLOW_ACTION_CSUM:
 			break;
 		case FLOW_ACTION_VLAN_PUSH:
@@ -583,6 +586,11 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
 					 &wed_index);
 	if (err)
 		return err;
+
+	/* the QoS queue of the GMAC for this priority (qos_map), if any */
+	q = wed_index < 0 ? mtk_qos_dev_queue(eth, odev, prio) : -1;
+	if (q >= 0)
+		mtk_foe_entry_set_queue(eth, &foe, q);
 
 	if (wed_index >= 0 && (err = mtk_wed_flow_add(wed_index)) < 0)
 		return err;
