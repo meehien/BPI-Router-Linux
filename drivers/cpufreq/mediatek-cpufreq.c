@@ -40,9 +40,11 @@ struct mtk_cpufreq_platform_data {
 	bool nvmem_volt_corr;
 	/*
 	 * Lowest voltage the debugfs OPP tuning files accept; 0 leaves the
-	 * files out. The highest is proc_max_volt.
+	 * files out. The highest is tune_max_volt, or proc_max_volt if that is
+	 * 0; it is also the top of the range asked from the proc regulator.
 	 */
 	int tune_min_volt;
+	int tune_max_volt;
 };
 
 /*
@@ -207,7 +209,8 @@ static int mtk_cpufreq_set_voltage(struct mtk_cpu_dvfs_info *info, int vproc)
 		ret = mtk_cpufreq_voltage_tracking(info, vproc);
 	else
 		ret = regulator_set_voltage(info->proc_reg, vproc,
-					    soc_data->proc_max_volt);
+					    max(soc_data->proc_max_volt,
+						soc_data->tune_max_volt));
 	if (!ret)
 		info->pre_vproc = vproc;
 
@@ -875,7 +878,7 @@ static void mtk_cpufreq_tune_add(struct device *pdev, struct device *dev,
 
 	t->dev = dev;
 	t->min_volt = soc_data->tune_min_volt;
-	t->max_volt = soc_data->proc_max_volt;
+	t->max_volt = soc_data->tune_max_volt ?: soc_data->proc_max_volt;
 	mutex_init(&t->lock);
 	debugfs_create_file(name, 0600, mtk_cpufreq_debugfs, t,
 			    &mtk_cpufreq_tune_fops);
@@ -1020,6 +1023,12 @@ static const struct mtk_cpufreq_platform_data mt7988_platform_data = {
 	.nvmem_volt_corr = 1,
 	.corr_data = mt7988_volt_corr_data,
 	.tune_min_volt = 700000,
+	/*
+	 * Above MediaTek's 1.12 V, for overclocking tests only. The CCI shares
+	 * the regulator and asks for at most the same (mtk-cci-devfreq,
+	 * mt7988 data); the regulator core keeps every consumer in range.
+	 */
+	.tune_max_volt = 1200000,
 };
 
 static const struct mtk_cpufreq_platform_data mt8183_platform_data = {
