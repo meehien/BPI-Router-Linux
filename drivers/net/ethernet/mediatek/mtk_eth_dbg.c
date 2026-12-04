@@ -1010,19 +1010,26 @@ static const struct file_operations mtketh_qos_queue_fops = {
 };
 
 /*
- * "<mac>": arm steering of the PPE flows of that MAC (source or destination) to
- * TOPS, active only while a TOPS program serves the TDMA (mtk_ppe_tops_consumer());
- * "off"
+ * "<mac|any> [ports]": arm steering to TOPS of the PPE flows of that MAC (source
+ * or destination; "any": all flows) whose final PSE port is in the hex mask
+ * ports (default: every port TOPS may send to, mtk_ppe_tops_ports()), active
+ * only while a TOPS program serves the TDMA (mtk_ppe_tops_consumer()); "off"
  */
 static int mtketh_tops_steer_show(struct seq_file *m, void *private)
 {
 	struct mtk_eth *eth = m->private;
 
-	if (READ_ONCE(eth->tops_steer))
-		seq_printf(m, "%pM", eth->tops_steer_mac);
-	else
+	if (READ_ONCE(eth->tops_steer)) {
+		if (eth->tops_sel.any)
+			seq_puts(m, "any");
+		else
+			seq_printf(m, "%pM", eth->tops_sel.mac);
+		seq_printf(m, " ports 0x%x", eth->tops_sel.ports);
+	} else {
 		seq_puts(m, "off");
-	seq_printf(m, ", TOPS consumer %s\n",
+	}
+	seq_printf(m, ", allowed ports 0x%x, TOPS consumer %s\n",
+		   mtk_ppe_tops_ports(eth),
 		   mtk_ppe_tops_live() ? "live" : "none");
 	return 0;
 }
@@ -1036,8 +1043,9 @@ static ssize_t mtketh_tops_steer_write(struct file *file, const char __user *ubu
 				       size_t count, loff_t *ppos)
 {
 	struct mtk_eth *eth = ((struct seq_file *)file->private_data)->private;
-	char buf[32];
-	u8 mac[ETH_ALEN];
+	struct mtk_tops_sel sel = {};
+	char buf[48], *p, *word;
+	const char *state;
 	int n;
 
 	if (count >= sizeof(buf))
@@ -1052,12 +1060,26 @@ static ssize_t mtketh_tops_steer_write(struct file *file, const char __user *ubu
 		dev_info(eth->dev, "TOPS steering off\n");
 		return count;
 	}
-	if (!mac_pton(buf, mac))
+	p = buf;
+	word = strsep(&p, " ");
+	if (!strcmp(word, "any"))
+		sel.any = true;
+	else if (!mac_pton(word, sel.mac))
+		return -EINVAL;
+	sel.ports = mtk_ppe_tops_ports(eth);
+	if (p && *p && kstrtou16(skip_spaces(p), 16, &sel.ports))
 		return -EINVAL;
 
-	n = mtk_ppe_tops_steer_set(eth, mac);
-	dev_info(eth->dev, "TOPS steering armed for %pM (%s), %d entries switched\n",
-		 mac, mtk_ppe_tops_live() ? "consumer live" : "waits for a TOPS consumer", n);
+	n = mtk_ppe_tops_steer_set(eth, &sel);
+	if (n < 0)
+		return n;
+	state = mtk_ppe_tops_live() ? "consumer live" : "waits for a TOPS consumer";
+	if (sel.any)
+		dev_info(eth->dev, "TOPS steering armed for all flows to ports 0x%x (%s), %d entries switched\n",
+			 sel.ports, state, n);
+	else
+		dev_info(eth->dev, "TOPS steering armed for %pM to ports 0x%x (%s), %d entries switched\n",
+			 sel.mac, sel.ports, state, n);
 	return count;
 }
 
