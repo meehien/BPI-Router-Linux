@@ -25,19 +25,19 @@
 	cci_opp: opp-table-cci {
 		compatible = "operating-points-v2";
 		opp-shared;
-		opp-480000000 {
+		cci_opp_0: opp-480000000 {
 			opp-hz = /bits/ 64 <480000000>;
 			opp-microvolt = <850000>;
 		};
-		opp-660000000 {
+		cci_opp_1: opp-660000000 {
 			opp-hz = /bits/ 64 <660000000>;
 			opp-microvolt = <850000>;
 		};
-		opp-900000000 {
+		cci_opp_2: opp-900000000 {
 			opp-hz = /bits/ 64 <900000000>;
 			opp-microvolt = <850000>;
 		};
-		opp-1080000000 {
+		cci_opp_3: opp-1080000000 {
 			opp-hz = /bits/ 64 <1080000000>;
 			opp-microvolt = <900000>;
 		};
@@ -114,18 +114,22 @@
 			opp-800000000 {
 				opp-hz = /bits/ 64 <800000000>;
 				opp-microvolt = <850000>;
+				required-opps = <&cci_opp_0>;
 			};
 			opp-1100000000 {
 				opp-hz = /bits/ 64 <1100000000>;
 				opp-microvolt = <850000>;
+				required-opps = <&cci_opp_1>;
 			};
 			opp-1500000000 {
 				opp-hz = /bits/ 64 <1500000000>;
 				opp-microvolt = <850000>;
+				required-opps = <&cci_opp_2>;
 			};
 			opp-1800000000 {
 				opp-hz = /bits/ 64 <1800000000>;
 				opp-microvolt = <900000>;
+				required-opps = <&cci_opp_3>;
 			};
 		};
 	};
