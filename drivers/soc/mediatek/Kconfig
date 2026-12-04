@@ -93,6 +93,7 @@ config MTK_NPU
 	tristate "MediaTek MT7988 NPU (TOPS) bring-up"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 	depends on PM && OF
+	depends on NET_MEDIATEK_SOC || !NET_MEDIATEK_SOC
 	select FW_LOADER
 	help
 	  Powers the TOPS cluster of the MT7988 netsys, loads the MediaTek

@@ -16,6 +16,7 @@
 #include <net/dsfield.h>
 
 #include "mtk_eth_soc.h"
+#include <linux/soc/mediatek/mtk_tops.h>
 #include "mtk_ppe.h"
 #include "mtk_ppe_regs.h"
 
@@ -688,6 +689,14 @@ void mtk_foe_entry_get_stats(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
 /* TPORT index that the PPE TPORT tables map to TOPS (port 10) on MT7988 */
 #define MTK_FOE_TPORT_TOPS		5
 
+/*
+ * Steering is armed by debugfs (eth->tops_steer, a MAC) and only active while
+ * a TOPS program serves the TDMA RX rings (mtk_ppe_tops_consumer()).
+ */
+static bool mtk_tops_live;
+static struct mtk_eth *mtk_tops_eth;
+static DEFINE_MUTEX(mtk_tops_lock);
+
 static bool mtk_foe_entry_has_mac(struct mtk_eth *eth, struct mtk_foe_entry *e,
 				  const u8 *mac)
 {
@@ -710,7 +719,8 @@ static void mtk_foe_entry_tops_steer(struct mtk_eth *eth,
 {
 	struct mtk_foe_mac_info *l2;
 
-	if (!READ_ONCE(eth->tops_steer) || !mtk_is_netsys_v3_or_greater(eth))
+	if (!READ_ONCE(eth->tops_steer) || !READ_ONCE(mtk_tops_live) ||
+	    !mtk_is_netsys_v3_or_greater(eth))
 		return;
 	if (!mtk_foe_entry_has_mac(eth, hwe, eth->tops_steer_mac))
 		return;
@@ -822,6 +832,55 @@ int mtk_ppe_tops_steer_flush(struct mtk_eth *eth, const u8 *mac)
 
 	return n;
 }
+
+/*
+ * Arm steering for mac (NULL: disarm). Entries that went to TOPS rebind the
+ * normal way; with a live TOPS consumer, the entries of mac rebind through
+ * TOPS. Returns how many entries were invalidated for mac.
+ */
+int mtk_ppe_tops_steer_set(struct mtk_eth *eth, const u8 *mac)
+{
+	int n = 0;
+
+	mutex_lock(&mtk_tops_lock);
+	WRITE_ONCE(eth->tops_steer, false);
+	mtk_ppe_tops_steer_flush(eth, NULL);
+	if (mac) {
+		ether_addr_copy(eth->tops_steer_mac, mac);
+		mtk_tops_eth = eth;
+		WRITE_ONCE(eth->tops_steer, true);
+		if (READ_ONCE(mtk_tops_live))
+			n = mtk_ppe_tops_steer_flush(eth, mac);
+	}
+	mutex_unlock(&mtk_tops_lock);
+
+	return n;
+}
+
+bool mtk_ppe_tops_live(void)
+{
+	return READ_ONCE(mtk_tops_live);
+}
+
+/* A TOPS program starts (live) or stops (!live) serving the TDMA RX rings. */
+void mtk_ppe_tops_consumer(bool live)
+{
+	struct mtk_eth *eth;
+	int n = 0;
+
+	mutex_lock(&mtk_tops_lock);
+	WRITE_ONCE(mtk_tops_live, live);
+	eth = mtk_tops_eth;
+	if (eth)
+		n = mtk_ppe_tops_steer_flush(eth, live && READ_ONCE(eth->tops_steer) ?
+					     eth->tops_steer_mac : NULL);
+	mutex_unlock(&mtk_tops_lock);
+
+	if (eth)
+		dev_info(eth->dev, "TOPS consumer %s, %d entries rebind\n",
+			 live ? "live" : "gone", n);
+}
+EXPORT_SYMBOL_GPL(mtk_ppe_tops_consumer);
 
 static int
 mtk_foe_entry_commit_l2(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
@@ -1198,6 +1257,11 @@ err_free_l2_flows:
 
 void mtk_ppe_deinit(struct mtk_eth *eth)
 {
+	mutex_lock(&mtk_tops_lock);
+	if (mtk_tops_eth == eth)
+		mtk_tops_eth = NULL;
+	mutex_unlock(&mtk_tops_lock);
+
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++) {
