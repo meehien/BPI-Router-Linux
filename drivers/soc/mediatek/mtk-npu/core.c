@@ -70,7 +70,9 @@
 #define TDMA_RX_DDONE			BIT(31)
 #define TDMA_RX_LS0			BIT(30)
 #define TDMA_RX_BUF_LEN			1600
-#define PSE_OQ_STA_TDMA			0x01b8	/* pse_oq_sta + 24: port 10 */
+/* PSE output queue status 5 (pse_oq_sta + 0x14): port 10 in bits 11:0, in pages */
+#define PSE_OQ_STA_TDMA			0x01b4
+#define PSE_OQ_TDMA_PAGES		GENMASK(11, 0)
 
 #define WDT_IRQ_STATUS			0x0140b0
 #define TOP_WDT_MODE			0x012000
@@ -776,7 +778,7 @@ static void npu_tdma_drain_stop(struct mtk_npu *n)
 				frames++;
 			}
 		}
-		oq = readl(n->netsys + PSE_OQ_STA_TDMA) & GENMASK(23, 0);
+		oq = readl(n->netsys + PSE_OQ_STA_TDMA) & PSE_OQ_TDMA_PAGES;
 		if ((!moved && !oq) || time_after(jiffies, end))
 			break;
 		if (!moved)
