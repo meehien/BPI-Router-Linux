@@ -17,6 +17,7 @@
 
 #include "mtk_eth_soc.h"
 #include <linux/soc/mediatek/mtk_tops.h>
+#include <net/dsa.h>
 #include "mtk_ppe.h"
 #include "mtk_ppe_regs.h"
 
@@ -690,8 +691,9 @@ void mtk_foe_entry_get_stats(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
 #define MTK_FOE_TPORT_TOPS		5
 
 /*
- * Steering is armed by debugfs (eth->tops_steer, a MAC) and only active while
- * a TOPS program serves the TDMA RX rings (mtk_ppe_tops_consumer()).
+ * Steering is armed by debugfs (eth->tops_steer, eth->tops_sel) and only
+ * active while a TOPS program serves the TDMA RX rings
+ * (mtk_ppe_tops_consumer()).
  */
 static bool mtk_tops_live;
 static struct mtk_eth *mtk_tops_eth;
@@ -709,10 +711,50 @@ static bool mtk_foe_entry_has_mac(struct mtk_eth *eth, struct mtk_foe_entry *e,
 }
 
 /*
- * The hardware copy of an entry of a steered MAC goes to TOPS. Only the
- * table entry changes: the driver's own copy keeps the normal TPORT, so an
- * entry rebinds the normal way once steering is off and the entry was
- * invalidated (mtk_ppe_tops_steer_flush()).
+ * Final PSE ports TOPS may send to: the GDMs (1, 2, 15) that exist, except a
+ * DSA conduit with the MTK special tag. TOPS sends through QDMA with a TX
+ * descriptor that carries no special-tag flag and no Wi-Fi info, so WDMA
+ * ports and MTK-tagged ports stay off.
+ */
+u16 mtk_ppe_tops_ports(struct mtk_eth *eth)
+{
+	static const u8 gdm_port[] = { 1, 2, 15 };
+	u16 ports = 0;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(gdm_port) && i < MTK_MAX_DEVS; i++) {
+		struct net_device *dev = eth->netdev[i];
+
+		if (!dev)
+			continue;
+#if IS_ENABLED(CONFIG_NET_DSA)
+		if (netdev_uses_dsa(dev) &&
+		    dev->dsa_ptr->tag_ops->proto == DSA_TAG_PROTO_MTK)
+			continue;
+#endif
+		ports |= BIT(gdm_port[i]);
+	}
+
+	return ports;
+}
+
+static bool mtk_foe_entry_tops_match(struct mtk_eth *eth,
+				     struct mtk_foe_entry *e,
+				     const struct mtk_tops_sel *sel)
+{
+	u32 port = FIELD_GET(MTK_FOE_IB2_DEST_PORT_V2,
+			     *mtk_foe_entry_ib2(eth, e));
+
+	if (!(sel->ports & BIT(port)))
+		return false;
+
+	return sel->any || mtk_foe_entry_has_mac(eth, e, sel->mac);
+}
+
+/*
+ * The hardware copy of a selected entry goes to TOPS. Only the table entry
+ * changes: the driver's own copy keeps the normal TPORT, so an entry rebinds
+ * the normal way once steering is off and the entry was invalidated.
  */
 static void mtk_foe_entry_tops_steer(struct mtk_eth *eth,
 				     struct mtk_foe_entry *hwe)
@@ -722,7 +764,7 @@ static void mtk_foe_entry_tops_steer(struct mtk_eth *eth,
 	if (!READ_ONCE(eth->tops_steer) || !READ_ONCE(mtk_tops_live) ||
 	    !mtk_is_netsys_v3_or_greater(eth))
 		return;
-	if (!mtk_foe_entry_has_mac(eth, hwe, eth->tops_steer_mac))
+	if (!mtk_foe_entry_tops_match(eth, hwe, &eth->tops_sel))
 		return;
 
 	l2 = mtk_foe_entry_l2(eth, hwe);
@@ -786,14 +828,15 @@ void mtk_foe_entry_clear(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
 }
 
 /*
- * Switch the bound table entries of mac to TOPS (mac set), or the entries that
- * go to TOPS back to their normal TPORT (mac NULL), in place in every PPE: no
+ * Switch the bound table entries that sel selects to TOPS (sel set), or the
+ * entries that go to TOPS back to their normal TPORT (sel NULL), in place in
+ * every PPE: no
  * entry is invalidated, so a flow changes path with its next packet instead
  * of after a rebind (bridged flows can take seconds to bind again). The normal
  * TPORT is the one mtk_foe_entry_set_queue() gives: 1 with a queue (PSE_QOS),
  * else 0. Returns how many entries were switched.
  */
-int mtk_ppe_tops_steer_flush(struct mtk_eth *eth, const u8 *mac)
+int mtk_ppe_tops_steer_flush(struct mtk_eth *eth, const struct mtk_tops_sel *sel)
 {
 	int i, n = 0;
 	u32 h;
@@ -818,8 +861,8 @@ int mtk_ppe_tops_steer_flush(struct mtk_eth *eth, const u8 *mac)
 			    MTK_FOE_STATE_BIND)
 				continue;
 			l2 = mtk_foe_entry_l2(eth, hwe);
-			if (mac) {
-				if (!mtk_foe_entry_has_mac(eth, hwe, mac))
+			if (sel) {
+				if (!mtk_foe_entry_tops_match(eth, hwe, sel))
 					continue;
 				tport = MTK_FOE_TPORT_TOPS;
 			} else {
@@ -846,23 +889,27 @@ int mtk_ppe_tops_steer_flush(struct mtk_eth *eth, const u8 *mac)
 }
 
 /*
- * Arm steering for mac (NULL: disarm). Entries that went to TOPS go back to
- * their normal TPORT; with a live TOPS consumer, the entries of mac switch to
- * TOPS. Returns how many entries were switched to TOPS.
+ * Arm steering for sel (NULL: disarm). Entries that went to TOPS go back to
+ * their normal TPORT; with a live TOPS consumer, the selected entries switch
+ * to TOPS. A port outside mtk_ppe_tops_ports() is refused (-EINVAL). Returns
+ * how many entries were switched to TOPS.
  */
-int mtk_ppe_tops_steer_set(struct mtk_eth *eth, const u8 *mac)
+int mtk_ppe_tops_steer_set(struct mtk_eth *eth, const struct mtk_tops_sel *sel)
 {
 	int n = 0;
+
+	if (sel && (!sel->ports || (sel->ports & ~mtk_ppe_tops_ports(eth))))
+		return -EINVAL;
 
 	mutex_lock(&mtk_tops_lock);
 	WRITE_ONCE(eth->tops_steer, false);
 	mtk_ppe_tops_steer_flush(eth, NULL);
-	if (mac) {
-		ether_addr_copy(eth->tops_steer_mac, mac);
+	if (sel) {
+		eth->tops_sel = *sel;
 		mtk_tops_eth = eth;
 		WRITE_ONCE(eth->tops_steer, true);
 		if (READ_ONCE(mtk_tops_live))
-			n = mtk_ppe_tops_steer_flush(eth, mac);
+			n = mtk_ppe_tops_steer_flush(eth, sel);
 	}
 	mutex_unlock(&mtk_tops_lock);
 
@@ -885,7 +932,7 @@ void mtk_ppe_tops_consumer(bool live)
 	eth = mtk_tops_eth;
 	if (eth)
 		n = mtk_ppe_tops_steer_flush(eth, live && READ_ONCE(eth->tops_steer) ?
-					     eth->tops_steer_mac : NULL);
+					     &eth->tops_sel : NULL);
 	mutex_unlock(&mtk_tops_lock);
 
 	if (eth)
