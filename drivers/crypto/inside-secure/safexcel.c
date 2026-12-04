@@ -611,6 +611,10 @@ static int safexcel_hw_init(struct safexcel_crypto_priv *priv)
 	 */
 	if (priv->flags & SAFEXCEL_HW_EIP197) {
 		val = readl(EIP197_HIA_AIC(priv) + EIP197_HIA_MST_CTRL);
+		if (priv->data->burst) {
+			val &= ~EIP197_MST_CTRL_BURST_MASK;
+			val |= priv->data->burst;
+		}
 		val |= EIP197_MST_CTRL_TX_MAX_CMD(5);
 		writel(val, EIP197_HIA_AIC(priv) + EIP197_HIA_MST_CTRL);
 	}
@@ -801,6 +805,13 @@ static int safexcel_hw_init(struct safexcel_crypto_priv *priv)
 		ret = eip197_load_firmwares(priv);
 		if (ret)
 			return ret;
+	}
+
+	if (priv->data->force_clocks) {
+		writel(0xffffffff,
+		       EIP197_HIA_GEN_CFG(priv) + EIP197_FORCE_CLOCK_ON);
+		writel(0xffffffff,
+		       EIP197_HIA_GEN_CFG(priv) + EIP197_FORCE_CLOCK_ON2);
 	}
 
 	return safexcel_hw_setup_cdesc_rings(priv) ?:
@@ -1846,7 +1857,22 @@ static const struct safexcel_priv_data eip197c_mxl_data = {
 	.fw_little_endian = true,
 };
 
+/*
+ * MT7988: without the forced clocks the engine never completes a request,
+ * and with 16 beat bursts scattered and misaligned data comes back wrong.
+ * MediaTek's driver kit sets up the engine as an AXI3 master with 8 beats.
+ */
+static const struct safexcel_priv_data eip197b_mt7988_data = {
+	.version = EIP197B_MRVL,
+	.force_clocks = true,
+	.burst = EIP197_MST_CTRL_BUS_BURST(3) | EIP197_MST_CTRL_RX_BURST(3),
+};
+
 static const struct of_device_id safexcel_of_match_table[] = {
+	{
+		.compatible = "mediatek,mt7988-crypto",
+		.data = &eip197b_mt7988_data,
+	},
 	{
 		.compatible = "inside-secure,safexcel-eip97ies",
 		.data = &eip97ies_mrvl_data,
