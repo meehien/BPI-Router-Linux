@@ -23,6 +23,7 @@
 #include <linux/netdevice.h>
 #include <linux/rtnetlink.h>
 #include <linux/ctype.h>
+#include <linux/hex.h>
 #include <linux/debugfs.h>
 #include <linux/of_mdio.h>
 #include <linux/of_address.h>
@@ -1008,6 +1009,89 @@ static const struct file_operations mtketh_qos_queue_fops = {
 	.release = single_release,
 };
 
+/*
+ * "<mac|any> [ports]": arm steering to TOPS of the PPE flows of that MAC (source
+ * or destination; "any": all flows) whose final PSE port is in the hex mask
+ * ports (default: mtk_ppe_tops_ports(); the WDMA ports and MTK-tagged GDMs
+ * only when given), active
+ * only while a TOPS program serves the TDMA (mtk_ppe_tops_consumer()); "off"
+ */
+static int mtketh_tops_steer_show(struct seq_file *m, void *private)
+{
+	struct mtk_eth *eth = m->private;
+
+	if (READ_ONCE(eth->tops_steer)) {
+		if (eth->tops_sel.any)
+			seq_puts(m, "any");
+		else
+			seq_printf(m, "%pM", eth->tops_sel.mac);
+		seq_printf(m, " ports 0x%x", eth->tops_sel.ports);
+	} else {
+		seq_puts(m, "off");
+	}
+	seq_printf(m, ", default ports 0x%x (WDMA and MTK-tagged GDMs only when given), TOPS consumer %s\n",
+		   mtk_ppe_tops_ports(eth),
+		   mtk_ppe_tops_live() ? "live" : "none");
+	return 0;
+}
+
+static int mtketh_tops_steer_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, mtketh_tops_steer_show, inode->i_private);
+}
+
+static ssize_t mtketh_tops_steer_write(struct file *file, const char __user *ubuf,
+				       size_t count, loff_t *ppos)
+{
+	struct mtk_eth *eth = ((struct seq_file *)file->private_data)->private;
+	struct mtk_tops_sel sel = {};
+	char buf[48], *p, *word;
+	const char *state;
+	int n;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	strim(buf);
+
+	if (!strcmp(buf, "off")) {
+		mtk_ppe_tops_steer_set(eth, NULL);
+		dev_info(eth->dev, "TOPS steering off\n");
+		return count;
+	}
+	p = buf;
+	word = strsep(&p, " ");
+	if (!strcmp(word, "any"))
+		sel.any = true;
+	else if (!mac_pton(word, sel.mac))
+		return -EINVAL;
+	sel.ports = mtk_ppe_tops_ports(eth);
+	if (p && *p && kstrtou16(skip_spaces(p), 16, &sel.ports))
+		return -EINVAL;
+
+	n = mtk_ppe_tops_steer_set(eth, &sel);
+	if (n < 0)
+		return n;
+	state = mtk_ppe_tops_live() ? "consumer live" : "waits for a TOPS consumer";
+	if (sel.any)
+		dev_info(eth->dev, "TOPS steering armed for all flows to ports 0x%x (%s), %d entries switched\n",
+			 sel.ports, state, n);
+	else
+		dev_info(eth->dev, "TOPS steering armed for %pM to ports 0x%x (%s), %d entries switched\n",
+			 sel.mac, sel.ports, state, n);
+	return count;
+}
+
+static const struct file_operations mtketh_tops_steer_fops = {
+	.open = mtketh_tops_steer_open,
+	.read = seq_read,
+	.write = mtketh_tops_steer_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 static int mtketh_qos_map_show(struct seq_file *m, void *private)
 {
 	struct mtk_eth *eth = m->private;
@@ -1114,6 +1198,8 @@ int mtketh_debugfs_init(struct mtk_eth *eth)
 			    &mtketh_qos_queue_fops);
 	debugfs_create_file("qos_map", 0600, eth_debug.root, eth,
 			    &mtketh_qos_map_fops);
+	debugfs_create_file("tops_steer", 0600, eth_debug.root, eth,
+			    &mtketh_tops_steer_fops);
 	if (mt7530_exist(eth)) {
 		debugfs_create_file("mt7530sw_regs", 0444,
 				    eth_debug.root, eth,

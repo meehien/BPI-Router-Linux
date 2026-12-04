@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/mediatek,mt7988-power-controller.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT7988 TOPS power domain controller
+
+maintainers:
+  - Mihai Ordean <research@mihaiordean.com>
+
+description:
+  The power control registers at the start of the MT7988 topmisc block switch
+  the two power domains of the TOPS (NPU) cluster in the netsys. The domain
+  numbers are in include/dt-bindings/power/mediatek,mt7988-power.h.
+
+properties:
+  $nodename:
+    pattern: '^power-controller@[0-9a-f]+$'
+
+  compatible:
+    const: mediatek,mt7988-power-controller
+
+  reg:
+    maxItems: 1
+
+  '#power-domain-cells':
+    const: 1
+
+required:
+  - compatible
+  - reg
+  - '#power-domain-cells'
+
+additionalProperties: false
+
+examples:
+  - |
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        power-controller@11d10000 {
+            compatible = "mediatek,mt7988-power-controller";
+            reg = <0 0x11d10000 0 0x84>;
+            #power-domain-cells = <1>;
+        };
+    };

@@ -89,4 +89,31 @@ config MTK_SOCINFO
 	  information about the SoC to the userspace including the
 	  manufacturer name, marketing name and soc name.
 
+config MTK_NPU
+	tristate "MediaTek MT7988 NPU (TOPS) bring-up"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on PM && OF
+	depends on NET_MEDIATEK_SOC || !NET_MEDIATEK_SOC
+	select FW_LOADER
+	help
+	  Powers the TOPS cluster of the MT7988 netsys, loads the MediaTek
+	  firmware (mediatek/tops-mgmt.img, mediatek/tops-offload.img) into
+	  its management and four offload Xtensa cores and waits for each
+	  core to report INIT_DONE. The tunnel offload of the MediaTek driver
+	  is not included: the cores stay idle. State in debugfs mtk-npu/.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called mtk-npu.
+
+config MTK_NPU_MEM_TEST
+	bool "Test the NPU memories before loading the firmware"
+	depends on MTK_NPU
+	default y
+	help
+	  Write and read back test patterns in the TCMs and L2 SRAM of the
+	  TOPS cluster before the firmware is loaded, then clear them. This
+	  shows that the power domains, clocks and the register window work
+	  before any code runs on the cores. It adds a short delay to the
+	  probe.
+
 endmenu

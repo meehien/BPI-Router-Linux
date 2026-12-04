@@ -26,6 +26,20 @@ config MTK_SCPSYS_PM_DOMAINS
 	  Control Processor System (SCPSYS) has several power management related
 	  tasks in the system.
 
+config MTK_MT7988_PM_DOMAINS
+	bool "MediaTek MT7988 TOPS power domains"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on PM && OF
+	default ARCH_MEDIATEK
+	select PM_GENERIC_DOMAINS
+	select REGMAP_MMIO
+	help
+	  Say y here to enable the two power domains of the TOPS (NPU)
+	  cluster in the MT7988 netsys. The controller sits at the start
+	  of the topmisc block. Both domains stay as the boot loader left
+	  them (off) until a driver of the cluster asks for power, so the
+	  driver changes nothing on its own.
+
 config MTK_MFG_PM_DOMAIN
 	bool "MediaTek MFlexGraphics power domain"
 	default ARCH_MEDIATEK

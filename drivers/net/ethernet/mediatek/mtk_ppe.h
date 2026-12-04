@@ -409,6 +409,20 @@ int mtk_foe_entry_set_queue(struct mtk_eth *eth, struct mtk_foe_entry *entry,
 			    unsigned int queue);
 int mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_flow_entry *entry);
 void mtk_foe_entry_clear(struct mtk_ppe *ppe, struct mtk_flow_entry *entry);
+/*
+ * Flows that go to TOPS while a TOPS program serves the TDMA: those whose final
+ * PSE port is in ports and, unless any, that carry mac as source or destination.
+ */
+struct mtk_tops_sel {
+	bool any;
+	u8 mac[ETH_ALEN];
+	u16 ports;
+};
+
+u16 mtk_ppe_tops_ports(struct mtk_eth *eth);
+int mtk_ppe_tops_steer_flush(struct mtk_eth *eth, const struct mtk_tops_sel *sel);
+int mtk_ppe_tops_steer_set(struct mtk_eth *eth, const struct mtk_tops_sel *sel);
+bool mtk_ppe_tops_live(void);
 int mtk_ppe_debugfs_init(struct mtk_ppe *ppe, int index);
 void mtk_foe_entry_get_stats(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
 			     int *idle);

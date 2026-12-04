@@ -1,0 +1,12 @@
+/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
+/*
+ * Copyright (c) 2025 MediaTek Inc.
+ */
+
+#ifndef _DT_BINDINGS_POWER_MEDIATEK_MT7988_POWER_H
+#define _DT_BINDINGS_POWER_MEDIATEK_MT7988_POWER_H
+
+#define MT7988_POWER_DOMAIN_TOPS0	0
+#define MT7988_POWER_DOMAIN_TOPS1	1
+
+#endif /* _DT_BINDINGS_POWER_MEDIATEK_MT7988_POWER_H */
