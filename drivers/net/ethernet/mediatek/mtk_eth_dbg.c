@@ -1056,7 +1056,7 @@ static ssize_t mtketh_tops_steer_write(struct file *file, const char __user *ubu
 		return -EINVAL;
 
 	n = mtk_ppe_tops_steer_set(eth, mac);
-	dev_info(eth->dev, "TOPS steering armed for %pM (%s), %d entries rebind\n",
+	dev_info(eth->dev, "TOPS steering armed for %pM (%s), %d entries switched\n",
 		 mac, mtk_ppe_tops_live() ? "consumer live" : "waits for a TOPS consumer", n);
 	return count;
 }
