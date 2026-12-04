@@ -713,11 +713,14 @@ static bool mtk_foe_entry_has_mac(struct mtk_eth *eth, struct mtk_foe_entry *e,
 }
 
 /*
- * Final PSE ports TOPS may send to: the GDMs (1, 2, 15) that exist, except a
- * DSA conduit with the MTK special tag. TOPS sends through QDMA with a TX
- * descriptor that carries no special-tag flag and no Wi-Fi info, so WDMA
- * ports and MTK-tagged ports stay off.
+ * Final PSE ports TOPS may send to by default: the GDMs (1, 2, 15) that exist,
+ * except a DSA conduit with the MTK special tag (the TX descriptor of TOPS
+ * carries no special-tag flag). The WDMA ports may be asked for explicitly:
+ * a TOPS program then has to hand each frame's Wi-Fi info back from its RX
+ * descriptor (tops-aqm does).
  */
+#define MTK_TOPS_WDMA_PORTS	(BIT(8) | BIT(9) | BIT(13))
+
 u16 mtk_ppe_tops_ports(struct mtk_eth *eth)
 {
 	static const u8 gdm_port[] = { 1, 2, 15 };
@@ -921,7 +924,8 @@ int mtk_ppe_tops_steer_set(struct mtk_eth *eth, const struct mtk_tops_sel *sel)
 {
 	int n = 0;
 
-	if (sel && (!sel->ports || (sel->ports & ~mtk_ppe_tops_ports(eth))))
+	if (sel && (!sel->ports ||
+		    (sel->ports & ~(mtk_ppe_tops_ports(eth) | MTK_TOPS_WDMA_PORTS))))
 		return -EINVAL;
 
 	mutex_lock(&mtk_tops_lock);
