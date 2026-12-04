@@ -461,6 +461,8 @@ retry_fw:
 
 	if (eip197_start_firmware(priv, ipuesz, ifppsz, minifw)) {
 		dev_dbg(priv->dev, "Firmware loaded successfully\n");
+		for (j = 0; j < FW_NB; j++)
+			release_firmware(fw[j]);
 		return 0;
 	}
 
