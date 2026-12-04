@@ -1012,7 +1012,8 @@ static const struct file_operations mtketh_qos_queue_fops = {
 /*
  * "<mac|any> [ports]": arm steering to TOPS of the PPE flows of that MAC (source
  * or destination; "any": all flows) whose final PSE port is in the hex mask
- * ports (default: every port TOPS may send to, mtk_ppe_tops_ports()), active
+ * ports (default: every port TOPS may send to, mtk_ppe_tops_ports(); the WDMA
+ * ports 0x2300 only when given), active
  * only while a TOPS program serves the TDMA (mtk_ppe_tops_consumer()); "off"
  */
 static int mtketh_tops_steer_show(struct seq_file *m, void *private)
@@ -1028,7 +1029,7 @@ static int mtketh_tops_steer_show(struct seq_file *m, void *private)
 	} else {
 		seq_puts(m, "off");
 	}
-	seq_printf(m, ", allowed ports 0x%x, TOPS consumer %s\n",
+	seq_printf(m, ", allowed ports 0x%x (Wi-Fi 0x2300 when given), TOPS consumer %s\n",
 		   mtk_ppe_tops_ports(eth),
 		   mtk_ppe_tops_live() ? "live" : "none");
 	return 0;
