@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Enables the TOPS (NPU) cluster of the MT7988, for the mtk-npu driver.
+ * Kept out of the base tree so that the module is not loaded at every
+ * boot: the firmware it starts writes netsys TDMA and CDM registers.
+ */
+
+/dts-v1/;
+/plugin/;
+
+&{/soc/npu@9100000} {
+	status = "okay";
+};
