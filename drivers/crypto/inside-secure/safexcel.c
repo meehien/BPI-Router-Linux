@@ -28,6 +28,10 @@ static u32 max_rings = EIP197_MAX_RINGS;
 module_param(max_rings, uint, 0644);
 MODULE_PARM_DESC(max_rings, "Maximum number of rings to use.");
 
+static int priority = SAFEXCEL_CRA_PRIORITY;
+module_param(priority, int, 0444);
+MODULE_PARM_DESC(priority, "Crypto API priority of all algorithms (default 300). Below the priority of the CPU's own drivers the engine is only used when it is asked for by driver name.");
+
 static void eip197_trc_cache_setupvirt(struct safexcel_crypto_priv *priv)
 {
 	int i;
@@ -429,7 +433,7 @@ static int eip197_load_firmwares(struct safexcel_crypto_priv *priv)
 retry_fw:
 	for (i = 0; i < FW_NB; i++) {
 		snprintf(fw_path, 37, "inside-secure/%s/%s", dir, fw_name[i]);
-		ret = firmware_request_nowarn(&fw[i], fw_path, priv->dev);
+		ret = request_firmware_direct(&fw[i], fw_path, priv->dev);
 		if (ret) {
 			if (minifw || priv->data->version != EIP197B_MRVL)
 				goto release_fw;
@@ -437,7 +441,7 @@ retry_fw:
 			/* Fallback to the old firmware location for the
 			 * EIP197b.
 			 */
-			ret = firmware_request_nowarn(&fw[i], fw_name[i],
+			ret = request_firmware_direct(&fw[i], fw_name[i],
 						      priv->dev);
 			if (ret)
 				goto release_fw;
@@ -457,6 +461,8 @@ retry_fw:
 
 	if (eip197_start_firmware(priv, ipuesz, ifppsz, minifw)) {
 		dev_dbg(priv->dev, "Firmware loaded successfully\n");
+		for (j = 0; j < FW_NB; j++)
+			release_firmware(fw[j]);
 		return 0;
 	}
 
@@ -605,6 +611,10 @@ static int safexcel_hw_init(struct safexcel_crypto_priv *priv)
 	 */
 	if (priv->flags & SAFEXCEL_HW_EIP197) {
 		val = readl(EIP197_HIA_AIC(priv) + EIP197_HIA_MST_CTRL);
+		if (priv->data->burst) {
+			val &= ~EIP197_MST_CTRL_BURST_MASK;
+			val |= priv->data->burst;
+		}
 		val |= EIP197_MST_CTRL_TX_MAX_CMD(5);
 		writel(val, EIP197_HIA_AIC(priv) + EIP197_HIA_MST_CTRL);
 	}
@@ -795,6 +805,13 @@ static int safexcel_hw_init(struct safexcel_crypto_priv *priv)
 		ret = eip197_load_firmwares(priv);
 		if (ret)
 			return ret;
+	}
+
+	if (priv->data->force_clocks) {
+		writel(0xffffffff,
+		       EIP197_HIA_GEN_CFG(priv) + EIP197_FORCE_CLOCK_ON);
+		writel(0xffffffff,
+		       EIP197_HIA_GEN_CFG(priv) + EIP197_FORCE_CLOCK_ON2);
 	}
 
 	return safexcel_hw_setup_cdesc_rings(priv) ?:
@@ -1270,12 +1287,16 @@ static int safexcel_register_algorithms(struct safexcel_crypto_priv *priv)
 			/* No, so don't register this ciphersuite */
 			continue;
 
-		if (safexcel_algs[i]->type == SAFEXCEL_ALG_TYPE_SKCIPHER)
+		if (safexcel_algs[i]->type == SAFEXCEL_ALG_TYPE_SKCIPHER) {
+			safexcel_algs[i]->alg.skcipher.base.cra_priority = priority;
 			ret = crypto_register_skcipher(&safexcel_algs[i]->alg.skcipher);
-		else if (safexcel_algs[i]->type == SAFEXCEL_ALG_TYPE_AEAD)
+		} else if (safexcel_algs[i]->type == SAFEXCEL_ALG_TYPE_AEAD) {
+			safexcel_algs[i]->alg.aead.base.cra_priority = priority;
 			ret = crypto_register_aead(&safexcel_algs[i]->alg.aead);
-		else
+		} else {
+			safexcel_algs[i]->alg.ahash.halg.base.cra_priority = priority;
 			ret = crypto_register_ahash(&safexcel_algs[i]->alg.ahash);
+		}
 
 		if (ret)
 			goto fail;
@@ -1577,7 +1598,8 @@ static int safexcel_probe_generic(void *pdev,
 
 	/* Get supported algorithms from EIP96 transform engine */
 	priv->hwconfig.algo_flags = readl(EIP197_PE(priv) +
-				    EIP197_PE_EIP96_OPTIONS(0));
+				    EIP197_PE_EIP96_OPTIONS(0)) &
+				    ~priv->data->algo_unsupported;
 
 	/* Print single info line describing what we just detected */
 	dev_info(priv->dev, "EIP%d:%x(%d,%d,%d,%d)-HIA:%x(%d,%d,%d),PE:%x/%x(alg:%08x)/%x/%x/%x\n",
@@ -1836,7 +1858,25 @@ static const struct safexcel_priv_data eip197c_mxl_data = {
 	.fw_little_endian = true,
 };
 
+/*
+ * MT7988: without the forced clocks the engine never completes a request,
+ * and with 16 beat bursts scattered and misaligned data comes back wrong.
+ * MediaTek's driver kit sets up the engine as an AXI3 master with 8 beats.
+ * The options register claims SHA-384/512, but the engine returns a digest
+ * of zeros for them, with no error.
+ */
+static const struct safexcel_priv_data eip197b_mt7988_data = {
+	.version = EIP197B_MRVL,
+	.force_clocks = true,
+	.burst = EIP197_MST_CTRL_BUS_BURST(3) | EIP197_MST_CTRL_RX_BURST(3),
+	.algo_unsupported = SAFEXCEL_ALG_SHA2_512,
+};
+
 static const struct of_device_id safexcel_of_match_table[] = {
+	{
+		.compatible = "mediatek,mt7988-crypto",
+		.data = &eip197b_mt7988_data,
+	},
 	{
 		.compatible = "inside-secure,safexcel-eip97ies",
 		.data = &eip97ies_mrvl_data,
