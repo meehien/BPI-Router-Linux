@@ -505,15 +505,6 @@ int mtk_npu_mbox_init(struct platform_device *pdev)
 		return irq;
 	}
 
-	ret = devm_request_irq(npu.dev, irq,
-			       mtk_npu_mbox_handler,
-			       IRQF_ONESHOT,
-			       pdev->name, NULL);
-	if (ret) {
-		NPU_NOTICE("request mailbox irq failed\n");
-		return ret;
-	}
-
 	for (i = 0; i < CORE_MAX; i++) {
 		INIT_LIST_HEAD(&mbox.core[MBOX_SEND][i].mdev_list);
 		INIT_LIST_HEAD(&mbox.core[MBOX_RECV][i].mdev_list);
@@ -522,6 +513,15 @@ int mtk_npu_mbox_init(struct platform_device *pdev)
 	}
 
 	mtk_npu_mbox_clear_all_cmd();
+
+	ret = devm_request_irq(npu.dev, irq,
+			       mtk_npu_mbox_handler,
+			       0,
+			       pdev->name, NULL);
+	if (ret) {
+		NPU_NOTICE("request mailbox irq failed\n");
+		return ret;
+	}
 
 	return ret;
 }
