@@ -434,7 +434,19 @@ static const struct mtk_ccifreq_platform_data mt8186_platform_data = {
 	.sram_max_volt = 1118750,
 };
 
+/*
+ * As mt8183 but with room above MediaTek's 1.12 V CPU limit: the CCI shares
+ * Vproc with the CPUs and the regulator core keeps every consumer in range,
+ * so this maximum caps the CPU too (mediatek-cpufreq tune_max_volt).
+ */
+static const struct mtk_ccifreq_platform_data mt7988_platform_data = {
+	.min_volt_shift = 100000,
+	.max_volt_shift = 200000,
+	.proc_max_volt = 1200000,
+};
+
 static const struct of_device_id mtk_ccifreq_machines[] = {
+	{ .compatible = "mediatek,mt7988-cci", .data = &mt7988_platform_data },
 	{ .compatible = "mediatek,mt8183-cci", .data = &mt8183_platform_data },
 	{ .compatible = "mediatek,mt8186-cci", .data = &mt8186_platform_data },
 	{ },
