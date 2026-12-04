@@ -26,6 +26,7 @@
 #include <linux/spinlock.h>
 #include <linux/string_choices.h>
 #include <linux/time.h>
+#include <linux/uaccess.h>
 #include <linux/wait.h>
 
 #include "npu/firmware.h"
@@ -46,6 +47,20 @@ static bool load_fw = true;
 module_param(load_fw, bool, 0444);
 MODULE_PARM_DESC(load_fw,
 		 "load and start the firmware (default); 0: power and memory test only");
+
+static char *fw_mgmt = NPU_MGMT_IMG;
+module_param(fw_mgmt, charp, 0444);
+MODULE_PARM_DESC(fw_mgmt, "image for the management core (default " NPU_MGMT_IMG ")");
+
+static char *fw_offload = NPU_OFFLOAD_IMG;
+module_param(fw_offload, charp, 0444);
+MODULE_PARM_DESC(fw_offload,
+		 "image for the four offload cores (default " NPU_OFFLOAD_IMG ")");
+
+static bool wait_init = true;
+module_param(wait_init, bool, 0444);
+MODULE_PARM_DESC(wait_init,
+		 "wait for INIT_DONE from every core and stop them without it (default); 0: leave the cores running, for images that do not use the MediaTek mailbox protocol");
 
 /* Used by the imported firmware, mailbox and memory test code. */
 struct npu npu;
@@ -102,6 +117,8 @@ struct mtk_npu {
 	u32 *netsys_before;
 	u32 *netsys_after;
 	unsigned int netsys_words;
+	u32 mem_off;			/* debugfs mem: what to read */
+	u32 mem_words;
 };
 
 static inline u32 npu_read(u32 reg)
@@ -306,12 +323,17 @@ static int npu_boot(struct mtk_npu *n)
 		npu_netsys_read(n, n->netsys_before);
 
 	start = ktime_get();
-	ret = mtk_npu_fw_bring_up_default_cores();
+	ret = mtk_npu_fw_bring_up_cores(fw_mgmt, fw_offload);
 	if (ret) {
 		npu_stop_cores();
 		return ret;
 	}
 	n->running = true;
+
+	if (!wait_init) {
+		dev_info(n->dev, "cores started, not waiting for INIT_DONE\n");
+		return 0;
+	}
 
 	wait_event_timeout(n->wait, npu_init_settled(n),
 			   msecs_to_jiffies(NPU_INIT_TIMEOUT_MS));
@@ -422,6 +444,104 @@ static int npu_netsys_show(struct seq_file *s, void *data)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(npu_netsys);
+
+/*
+ * The memories of the cluster in the host window, the only ranges the mem
+ * file reads: the rest of the window holds registers.
+ */
+static const struct {
+	u32 start;
+	u32 len;
+} npu_mem_ranges[] = {
+	{ TOP_L2SRAM_COM, L2SRAM_COM_LEN },
+	{ TOP_CORE_M_DTCM, CORE_M_XTCM_LEN },
+	{ TOP_CORE_M_ITCM, CORE_M_XTCM_LEN },
+	{ CLUST_L2SRAM_PKT, L2SRAM_PKT_LEN },
+	{ CLUST_L2SRAM_COM, L2SRAM_COM_LEN },
+	{ CLUST_CORE_X_DTCM(0), CORE_X_XTCM_LEN },
+	{ CLUST_CORE_X_ITCM(0), CORE_X_XTCM_LEN },
+	{ CLUST_CORE_X_DTCM(1), CORE_X_XTCM_LEN },
+	{ CLUST_CORE_X_ITCM(1), CORE_X_XTCM_LEN },
+	{ CLUST_CORE_X_DTCM(2), CORE_X_XTCM_LEN },
+	{ CLUST_CORE_X_ITCM(2), CORE_X_XTCM_LEN },
+	{ CLUST_CORE_X_DTCM(3), CORE_X_XTCM_LEN },
+	{ CLUST_CORE_X_ITCM(3), CORE_X_XTCM_LEN },
+};
+
+#define NPU_MEM_MAX_WORDS	1024
+
+static bool npu_mem_valid(u32 off, u32 words)
+{
+	u64 end = (u64)off + 4ULL * words;
+	int i;
+
+	if (off & 3 || !words || words > NPU_MEM_MAX_WORDS)
+		return false;
+	for (i = 0; i < ARRAY_SIZE(npu_mem_ranges); i++)
+		if (off >= npu_mem_ranges[i].start &&
+		    end <= (u64)npu_mem_ranges[i].start + npu_mem_ranges[i].len)
+			return true;
+
+	return false;
+}
+
+/* write "<offset> [words]" (offset in the host window), then read */
+static int npu_mem_show(struct seq_file *s, void *data)
+{
+	struct mtk_npu *n = s->private;
+	u32 off = READ_ONCE(n->mem_off), words = READ_ONCE(n->mem_words);
+	u32 i;
+
+	if (!n->powered || !npu_mem_valid(off, words))
+		return -EINVAL;
+
+	for (i = 0; i < words; i++) {
+		if (!(i % 4))
+			seq_printf(s, "%s0x%06x:", i ? "\n" : "", off + 4 * i);
+		seq_printf(s, " %08x", npu_read(off + 4 * i));
+	}
+	seq_putc(s, '\n');
+
+	return 0;
+}
+
+static int npu_mem_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, npu_mem_show, inode->i_private);
+}
+
+static ssize_t npu_mem_write(struct file *file, const char __user *ubuf,
+			     size_t count, loff_t *ppos)
+{
+	struct mtk_npu *n = ((struct seq_file *)file->private_data)->private;
+	char buf[32];
+	u32 off, words = 16;
+	int ret;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+
+	ret = sscanf(buf, "%x %u", &off, &words);
+	if (ret < 1 || !npu_mem_valid(off, words))
+		return -EINVAL;
+
+	WRITE_ONCE(n->mem_off, off);
+	WRITE_ONCE(n->mem_words, words);
+
+	return count;
+}
+
+static const struct file_operations npu_mem_fops = {
+	.owner = THIS_MODULE,
+	.open = npu_mem_open,
+	.read = seq_read,
+	.write = npu_mem_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
 
 static int npu_check_fuse(struct mtk_npu *n)
 {
@@ -602,6 +722,9 @@ static int mtk_npu_probe(struct platform_device *pdev)
 
 	n->dbg = debugfs_create_dir("mtk-npu", NULL);
 	debugfs_create_file("status", 0400, n->dbg, n, &npu_status_fops);
+	n->mem_off = CLUST_CORE_X_DTCM(0);
+	n->mem_words = 16;
+	debugfs_create_file("mem", 0600, n->dbg, n, &npu_mem_fops);
 	if (n->netsys)
 		debugfs_create_file("netsys", 0400, n->dbg, n,
 				    &npu_netsys_fops);
