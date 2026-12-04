@@ -275,8 +275,9 @@ static int mtk_cpufreq_nvmem_volt_corr(struct mtk_cpu_dvfs_info *info,
 			pr_warn("force update voltage to %u\n", corr_data->vmax);
 			target_voltage = corr_data->vmax;
 		}
-		dev_pm_opp_remove(info->cpu_dev, corr_data->freq);
-		dev_pm_opp_add(info->cpu_dev, corr_data->freq, target_voltage);
+		dev_pm_opp_adjust_voltage(info->cpu_dev, corr_data->freq,
+					  target_voltage, target_voltage,
+					  target_voltage);
 		corr_data = &info->soc_data->corr_data[i + 1];
 	}
 
