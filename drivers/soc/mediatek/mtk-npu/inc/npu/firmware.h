@@ -25,7 +25,10 @@ const char *mtk_npu_fw_attr_get_property(enum npu_role_type rtype, u32 idx);
 const char *mtk_npu_fw_attr_get_value(enum npu_role_type rtype,
 				       const char *property);
 
-int mtk_npu_fw_bring_up_default_cores(void);
+#define NPU_MGMT_IMG				"mediatek/tops-mgmt.img"
+#define NPU_OFFLOAD_IMG				"mediatek/tops-offload.img"
+
+int mtk_npu_fw_bring_up_cores(const char *mgmt, const char *offload);
 void mtk_npu_fw_clean_up(void);
 int mtk_npu_fw_init(struct platform_device *pdev);
 #endif /* _NPU_FW_H_ */

@@ -21,8 +21,6 @@
 #include "npu/mem-test.h"
 #include "npu/mcu.h"
 
-#define NPU_MGMT_IMG				"mediatek/tops-mgmt.img"
-#define NPU_OFFLOAD_IMG				"mediatek/tops-offload.img"
 
 #define MTK_SIP_NPU_LOAD			0xC2000560
 
@@ -741,17 +739,15 @@ err_out:
 	return ret;
 }
 
-int mtk_npu_fw_bring_up_default_cores(void)
+int mtk_npu_fw_bring_up_cores(const char *mgmt, const char *offload)
 {
 	int ret;
 
-	ret = mtk_npu_fw_bring_up_core(NPU_MGMT_IMG);
+	ret = mtk_npu_fw_bring_up_core(mgmt);
 	if (ret)
 		return ret;
 
-	ret = mtk_npu_fw_bring_up_core(NPU_OFFLOAD_IMG);
-
-	return ret;
+	return mtk_npu_fw_bring_up_core(offload);
 }
 
 #if defined(CONFIG_MTK_NPU_CORE_DEBUG)
