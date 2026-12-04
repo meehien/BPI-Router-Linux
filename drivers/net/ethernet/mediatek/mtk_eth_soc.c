@@ -3065,15 +3065,18 @@ int mtk_qos_lookup(struct mtk_eth *eth, int id, u32 prio)
 	u32 ets = READ_ONCE(t->ets);
 	int i, q;
 
-	/* the band as sch_ets picks it: its own class in the priority, else
-	 * the priomap
+	/* the band as sch_ets picks it without filters: its own class in the
+	 * priority, else the priomap, where a priority with a foreign major
+	 * counts as 0
 	 */
 	if (ets) {
 		u32 band = TC_H_MIN(prio);
 
-		if (TC_H_MAJ(prio) != TC_H_MAJ(ets) || !band ||
-		    band > READ_ONCE(t->bands))
-			band = READ_ONCE(t->priomap[prio & TC_PRIO_MAX]) + 1;
+		if (TC_H_MAJ(prio) != TC_H_MAJ(ets))
+			band = READ_ONCE(t->priomap[TC_H_MAJ(prio) ? 0 :
+						    prio & TC_PRIO_MAX]) + 1;
+		else if (!band || band > READ_ONCE(t->bands))
+			band = READ_ONCE(t->priomap[0]) + 1;
 		if (band <= MTK_QOS_TC_BANDS)
 			return READ_ONCE(t->queue[band - 1]);
 	}
