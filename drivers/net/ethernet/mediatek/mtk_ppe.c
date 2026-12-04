@@ -16,6 +16,7 @@
 #include <net/dsfield.h>
 
 #include "mtk_eth_soc.h"
+#include <linux/jhash.h>
 #include <linux/soc/mediatek/mtk_tops.h>
 #include <net/dsa.h>
 #include "mtk_ppe.h"
@@ -697,6 +698,7 @@ void mtk_foe_entry_get_stats(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
  */
 static bool mtk_tops_live;
 static struct mtk_eth *mtk_tops_eth;
+static struct mtk_eth *mtk_tops_dev;	/* the netsys v3 frame engine, for mtk-npu */
 static DEFINE_MUTEX(mtk_tops_lock);
 
 static bool mtk_foe_entry_has_mac(struct mtk_eth *eth, struct mtk_foe_entry *e,
@@ -751,6 +753,32 @@ static bool mtk_foe_entry_tops_match(struct mtk_eth *eth,
 	return sel->any || mtk_foe_entry_has_mac(eth, e, sel->mac);
 }
 
+/* tops_entry, a field the PPE hands to TOPS with each packet (tinfo 13:8) */
+#define MTK_FOE_TINFO_TOPS_ENTRY	GENMASK(13, 8)
+
+/*
+ * Point a hardware entry at TOPS or back at its normal TPORT. Going to TOPS,
+ * an IPv4 entry also carries a device number 2-63 in tops_entry, from its
+ * original source address: for an upload that is the LAN device, which the
+ * packet no longer shows after NAT (the AQM on TOPS shares the uplink per
+ * device first). Going back, tops_entry is cleared again.
+ */
+static void mtk_foe_entry_tops_set(struct mtk_eth *eth, struct mtk_foe_entry *e,
+				   u16 tport)
+{
+	struct mtk_foe_mac_info *l2 = mtk_foe_entry_l2(eth, e);
+	int type = mtk_get_ib1_pkt_type(eth, e->ib1);
+
+	l2->tinfo &= ~MTK_FOE_TINFO_TOPS_ENTRY;
+	if (tport == MTK_FOE_TPORT_TOPS &&
+	    (type == MTK_PPE_PKT_TYPE_IPV4_HNAPT ||
+	     type == MTK_PPE_PKT_TYPE_IPV4_ROUTE))
+		l2->tinfo |= FIELD_PREP(MTK_FOE_TINFO_TOPS_ENTRY,
+					2 + jhash_1word(e->ipv4.orig.src_ip, 0) % 62);
+	l2->tport &= ~MTK_FOE_TPORT_IDX;
+	l2->tport |= FIELD_PREP(MTK_FOE_TPORT_IDX, tport);
+}
+
 /*
  * The hardware copy of a selected entry goes to TOPS. Only the table entry
  * changes: the driver's own copy keeps the normal TPORT, so an entry rebinds
@@ -759,17 +787,13 @@ static bool mtk_foe_entry_tops_match(struct mtk_eth *eth,
 static void mtk_foe_entry_tops_steer(struct mtk_eth *eth,
 				     struct mtk_foe_entry *hwe)
 {
-	struct mtk_foe_mac_info *l2;
-
 	if (!READ_ONCE(eth->tops_steer) || !READ_ONCE(mtk_tops_live) ||
 	    !mtk_is_netsys_v3_or_greater(eth))
 		return;
 	if (!mtk_foe_entry_tops_match(eth, hwe, &eth->tops_sel))
 		return;
 
-	l2 = mtk_foe_entry_l2(eth, hwe);
-	l2->tport &= ~MTK_FOE_TPORT_IDX;
-	l2->tport |= FIELD_PREP(MTK_FOE_TPORT_IDX, MTK_FOE_TPORT_TOPS);
+	mtk_foe_entry_tops_set(eth, hwe, MTK_FOE_TPORT_TOPS);
 }
 
 static void
@@ -873,8 +897,7 @@ int mtk_ppe_tops_steer_flush(struct mtk_eth *eth, const struct mtk_tops_sel *sel
 					 MTK_FOE_IB2_PSE_QOS_V2) ? 1 : 0;
 			}
 
-			l2->tport &= ~MTK_FOE_TPORT_IDX;
-			l2->tport |= FIELD_PREP(MTK_FOE_TPORT_IDX, tport);
+			mtk_foe_entry_tops_set(eth, hwe, tport);
 			hit = true;
 			n++;
 		}
@@ -915,6 +938,29 @@ int mtk_ppe_tops_steer_set(struct mtk_eth *eth, const struct mtk_tops_sel *sel)
 
 	return n;
 }
+
+/*
+ * For mtk-npu (a TOPS program that runs as a service): steer every flow whose
+ * final PSE port is in ports (0: every port mtk_ppe_tops_ports() allows), or
+ * stop steering (!on). Returns how many entries were switched, or an error.
+ */
+int mtk_ppe_tops_steer_any(u16 ports, bool on)
+{
+	struct mtk_tops_sel sel = { .any = true };
+	struct mtk_eth *eth;
+
+	mutex_lock(&mtk_tops_lock);
+	eth = mtk_tops_dev;
+	mutex_unlock(&mtk_tops_lock);
+	if (!eth)
+		return -ENODEV;
+	if (!on)
+		return mtk_ppe_tops_steer_set(eth, NULL);
+
+	sel.ports = ports ?: mtk_ppe_tops_ports(eth);
+	return mtk_ppe_tops_steer_set(eth, &sel);
+}
+EXPORT_SYMBOL_GPL(mtk_ppe_tops_steer_any);
 
 bool mtk_ppe_tops_live(void)
 {
@@ -1261,6 +1307,13 @@ struct mtk_ppe *mtk_ppe_init(struct mtk_eth *eth, void __iomem *base, int index)
 	if (!ppe)
 		return NULL;
 
+	if (mtk_is_netsys_v3_or_greater(eth)) {
+		mutex_lock(&mtk_tops_lock);
+		if (!mtk_tops_dev)
+			mtk_tops_dev = eth;
+		mutex_unlock(&mtk_tops_lock);
+	}
+
 	rhashtable_init(&ppe->l2_flows, &mtk_flow_l2_ht_params);
 
 	/* need to allocate a separate device, since it PPE DMA access is
@@ -1319,6 +1372,8 @@ void mtk_ppe_deinit(struct mtk_eth *eth)
 	mutex_lock(&mtk_tops_lock);
 	if (mtk_tops_eth == eth)
 		mtk_tops_eth = NULL;
+	if (mtk_tops_dev == eth)
+		mtk_tops_dev = NULL;
 	mutex_unlock(&mtk_tops_lock);
 
 	int i;

@@ -3,6 +3,7 @@
 #define __LINUX_SOC_MEDIATEK_MTK_TOPS_H
 
 #include <linux/kconfig.h>
+#include <linux/errno.h>
 #include <linux/types.h>
 
 /*
@@ -14,9 +15,15 @@
  */
 #if IS_REACHABLE(CONFIG_NET_MEDIATEK_SOC)
 void mtk_ppe_tops_consumer(bool live);
+int mtk_ppe_tops_steer_any(u16 ports, bool on);
 #else
 static inline void mtk_ppe_tops_consumer(bool live)
 {
+}
+
+static inline int mtk_ppe_tops_steer_any(u16 ports, bool on)
+{
+	return -ENODEV;
 }
 #endif
 
