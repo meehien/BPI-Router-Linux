@@ -106,6 +106,7 @@ struct mtk_npu {
 	u32 init_done;			/* BIT(core) that reported INIT_DONE */
 	u32 other_msg;			/* BIT(core) that sent anything else */
 	u32 last_msg[CORE_NPU_NUM][2];
+	u32 msgs[CORE_NPU_NUM];		/* messages received per core */
 	u32 wdt_cores;
 	int mbox_irq;
 	int wdt_irq;
@@ -165,6 +166,7 @@ static enum mbox_msg_cnt npu_core_ctrl_msg(struct mailbox_dev *mdev,
 	spin_lock_irqsave(&n->lock, flags);
 	n->last_msg[mdev->core][0] = msg->msg1;
 	n->last_msg[mdev->core][1] = msg->msg2;
+	n->msgs[mdev->core]++;
 	if (msg->msg1 == MCU_CMD_TYPE_INIT_DONE)
 		n->init_done |= BIT(mdev->core);
 	else
@@ -317,6 +319,7 @@ static int npu_boot(struct mtk_npu *n)
 	n->init_done = 0;
 	n->other_msg = 0;
 	n->wdt_cores = 0;
+	memset(n->msgs, 0, sizeof(n->msgs));
 	spin_unlock_irqrestore(&n->lock, flags);
 
 	if (n->netsys)
@@ -380,7 +383,7 @@ static int npu_status_show(struct seq_file *s, void *data)
 	struct mtk_npu *n = s->private;
 	unsigned long flags;
 	u32 done, other, wdt;
-	u32 last[CORE_NPU_NUM][2];
+	u32 last[CORE_NPU_NUM][2], msgs[CORE_NPU_NUM];
 	int i;
 
 	spin_lock_irqsave(&n->lock, flags);
@@ -388,6 +391,7 @@ static int npu_status_show(struct seq_file *s, void *data)
 	other = n->other_msg;
 	wdt = n->wdt_cores;
 	memcpy(last, n->last_msg, sizeof(last));
+	memcpy(msgs, n->msgs, sizeof(msgs));
 	spin_unlock_irqrestore(&n->lock, flags);
 
 	seq_printf(s, "powered %s, running %s\n", str_yes_no(n->powered),
@@ -412,10 +416,10 @@ static int npu_status_show(struct seq_file *s, void *data)
 			ctrl = npu_read(CLUST_CORE_NPU_CTRL(i));
 			vec = npu_read(CLUST_CORE_X_RESET_VECTOR(i));
 		}
-		seq_printf(s, "%-8s %-9s sw_rst %u ctrl 0x%x vector 0x%08x last 0x%x 0x%x\n",
+		seq_printf(s, "%-8s %-9s sw_rst %u ctrl 0x%x vector 0x%08x msgs %u last 0x%x 0x%x\n",
 			   npu_core_names[i],
 			   done & BIT(i) ? "init_done" : "-",
-			   rst, ctrl, vec, last[i][0], last[i][1]);
+			   rst, ctrl, vec, msgs[i], last[i][0], last[i][1]);
 	}
 
 	seq_printf(s, "wdt status 0x%x\n", npu_read(WDT_IRQ_STATUS));
@@ -533,6 +537,56 @@ static ssize_t npu_mem_write(struct file *file, const char __user *ubuf,
 
 	return count;
 }
+
+/*
+ * write "<core> <msg1> [msg2]" (core 0-3 offload, 4 management): a CORE_CTRL
+ * message from the host. For images of our own only: the MediaTek firmware
+ * takes msg1 as an MCU command.
+ */
+static ssize_t npu_send_write(struct file *file, const char __user *ubuf,
+			      size_t count, loff_t *ppos)
+{
+	struct mtk_npu *n = file->private_data;
+	u32 core, msg1, msg2 = 0, set, msg;
+	char buf[48];
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+
+	if (sscanf(buf, "%u %i %i", &core, &msg1, &msg2) < 2 ||
+	    core >= CORE_NPU_NUM)
+		return -EINVAL;
+	if (!n->running)
+		return -ENODEV;
+
+	if (core == CORE_MGMT) {
+		set = NPU_TOP_AP_TO_CM_CMD_SET;
+		msg = NPU_TOP_AP_TO_CM_MSG_N(0);
+	} else {
+		set = NPU_CLUST0_AP_TO_CX_CMD_SET(core);
+		msg = NPU_CLUST0_AP_TO_CX_MSG_N(core, 0);
+	}
+	/* the core has not taken the last one yet */
+	if (npu_read(set))
+		return -EBUSY;
+
+	npu_write(msg, MBOX_AP2CM_CMD_CORE_CTRL);
+	npu_write(msg + 0x4, msg1);
+	npu_write(msg + 0x8, msg2);
+	npu_write(set, BIT(MBOX_AP2CM_CMD_CORE_CTRL));
+
+	return count;
+}
+
+static const struct file_operations npu_send_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = npu_send_write,
+	.llseek = noop_llseek,
+};
 
 static const struct file_operations npu_mem_fops = {
 	.owner = THIS_MODULE,
@@ -725,6 +779,7 @@ static int mtk_npu_probe(struct platform_device *pdev)
 	n->mem_off = CLUST_CORE_X_DTCM(0);
 	n->mem_words = 16;
 	debugfs_create_file("mem", 0600, n->dbg, n, &npu_mem_fops);
+	debugfs_create_file("send", 0200, n->dbg, n, &npu_send_fops);
 	if (n->netsys)
 		debugfs_create_file("netsys", 0400, n->dbg, n,
 				    &npu_netsys_fops);
