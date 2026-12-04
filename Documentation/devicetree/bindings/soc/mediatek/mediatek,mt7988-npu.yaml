@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/mediatek/mediatek,mt7988-npu.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT7988 NPU (TOPS) cluster
+
+maintainers:
+  - Mihai Ordean <research@mihaiordean.com>
+
+description:
+  The TOPS cluster of the MT7988 netsys has one management and four offload
+  Xtensa cores with their own TCMs and L2 SRAM. The host loads their
+  firmware through the register window and talks to them over mailboxes.
+
+properties:
+  compatible:
+    const: mediatek,mt7988-npu
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 3
+
+  interrupt-names:
+    items:
+      - const: tdma-tx-pause
+      - const: mbox
+      - const: wdt
+
+  clocks:
+    maxItems: 5
+
+  clock-names:
+    items:
+      - const: bus
+      - const: sram
+      - const: xdma
+      - const: offload
+      - const: mgmt
+
+  power-domains:
+    maxItems: 2
+
+  power-domain-names:
+    items:
+      - const: tops0
+      - const: tops1
+
+  mediatek,netsys:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The netsys ethernet (frame engine) node. The firmware writes some of
+      its TDMA and CDM registers; with this link the driver reads them
+      before and after it starts the cores.
+
+  nvmem-cells:
+    maxItems: 1
+    description: efuse word that is non-zero when the cluster is fused off
+
+  nvmem-cell-names:
+    items:
+      - const: disable
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - interrupt-names
+  - clocks
+  - clock-names
+  - power-domains
+  - power-domain-names
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/mediatek,mt7988-clk.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/power/mediatek,mt7988-power.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        npu@9100000 {
+            compatible = "mediatek,mt7988-npu";
+            reg = <0 0x09100000 0 0x01000000>;
+            interrupts = <GIC_SPI 196 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 280 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 281 IRQ_TYPE_LEVEL_HIGH>;
+            interrupt-names = "tdma-tx-pause", "mbox", "wdt";
+            clocks = <&topckgen CLK_TOP_BUS_TOPS_SEL>,
+                     <&topckgen CLK_TOP_TOPS_P2_26M_SEL>,
+                     <&topckgen CLK_TOP_NETSYS_TOPS_400M_SEL>,
+                     <&topckgen CLK_TOP_NPU_TOPS_SEL>,
+                     <&topckgen CLK_TOP_NPU_SEL>;
+            clock-names = "bus", "sram", "xdma", "offload", "mgmt";
+            power-domains = <&tops_pwr MT7988_POWER_DOMAIN_TOPS0>,
+                            <&tops_pwr MT7988_POWER_DOMAIN_TOPS1>;
+            power-domain-names = "tops0", "tops1";
+        };
+    };
