@@ -72,17 +72,33 @@ static const char * const npu_clk_names[] = {
 static const char * const npu_pd_names[] = { "tops0", "tops1" };
 
 /*
- * netsys registers that the MT7988 firmware images hold in their literal
- * pools and store to: the TDMA block and two CDM settings. They are read
- * before and after the start of the cores, and the changes are logged.
+ * netsys registers read before and after the start of the cores, and the
+ * changes logged: those the MT7988 firmware images store to (the TDMA block
+ * and two CDM settings), and those that decide which traffic reaches the
+ * cores and how it leaves them: PSE input/output queue status, the CDM6 (TOPS
+ * port) state, the forward configuration of the three GDMs, GLO_MEM_CFG (CLS,
+ * DIP filter, CDRT), the default CPU port and the TPORT table of each PPE.
+ * None of them clears on read.
  */
 static const struct {
 	u32 start;
 	u32 end;
 } npu_netsys_watch[] = {
+	{ 0x0180, 0x01bc },	/* PSE_IQ_STA, PSE_OQ_STA */
+	{ 0x0328, 0x0328 },	/* CDM6 FSM */
+	{ 0x0500, 0x0500 },	/* GDMA1_FWD_CFG */
+	{ 0x0540, 0x0540 },	/* GDMA3_FWD_CFG */
+	{ 0x0600, 0x0600 },	/* GLO_MEM_CFG */
+	{ 0x1500, 0x1500 },	/* GDMA2_FWD_CFG */
 	{ 0x162c, 0x162c },
 	{ 0x1650, 0x1650 },
-	{ 0x6000, 0x63fc },
+	{ 0x2248, 0x224c },	/* PPE0 default CPU port */
+	{ 0x2258, 0x225c },	/* PPE0 TPORT table */
+	{ 0x2648, 0x264c },	/* PPE1 */
+	{ 0x2658, 0x265c },
+	{ 0x2e48, 0x2e4c },	/* PPE2 */
+	{ 0x2e58, 0x2e5c },
+	{ 0x6000, 0x63fc },	/* TDMA */
 };
 
 static const char * const npu_core_names[CORE_NPU_NUM] = {
