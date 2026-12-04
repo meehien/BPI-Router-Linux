@@ -13,7 +13,9 @@ properties:
   compatible:
     oneOf:
       - items:
-          - const: marvell,armada-cp110-crypto
+          - enum:
+              - marvell,armada-cp110-crypto
+              - mediatek,mt7988-crypto
           - const: inside-secure,safexcel-eip197b
       - items:
           - enum:
