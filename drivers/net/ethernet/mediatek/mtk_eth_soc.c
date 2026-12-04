@@ -3515,6 +3515,9 @@ static void mtk_qos_tc_clear_queue(struct mtk_eth *eth, int q)
 	eth->qos.queues &= ~BIT(q);
 }
 
+/* the minimum of a DRR band: the 10 Mbit/s of mtk_tx_alloc() */
+#define MTK_QOS_TC_DRR_MIN_KBPS	10000
+
 /* the rate a strict band gets as its minimum: the scheduler's, or line */
 static u32 mtk_qos_tc_strict_kbps(struct mtk_qos_tc *t)
 {
@@ -3671,8 +3674,14 @@ int mtk_qos_setup_tc_ets(struct net_device *dev, struct tc_ets_qopt_offload *opt
 						       mtk_qos_tc_strict_kbps(t), 15);
 				t->strict = i;
 			} else {
+				/* keep the minimum every queue has after
+				 * mtk_tx_alloc(): without one the QDMA gives
+				 * the queue unlimited priority and it starves
+				 * the strict band
+				 */
 				w = DIV_ROUND_CLOSEST(15 * p->quanta[i], qmax);
-				mtk_qos_tc_write_queue(eth, q, t->sched, 0,
+				mtk_qos_tc_write_queue(eth, q, t->sched,
+						       MTK_QOS_TC_DRR_MIN_KBPS,
 						       clamp_t(u32, w, 1, 14));
 			}
 			WRITE_ONCE(t->queue[i], q);
