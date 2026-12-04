@@ -714,12 +714,25 @@ static bool mtk_foe_entry_has_mac(struct mtk_eth *eth, struct mtk_foe_entry *e,
 
 /*
  * Final PSE ports TOPS may send to by default: the GDMs (1, 2, 15) that exist,
- * except a DSA conduit with the MTK special tag (the TX descriptor of TOPS
- * carries no special-tag flag). The WDMA ports may be asked for explicitly:
- * a TOPS program then has to hand each frame's Wi-Fi info back from its RX
- * descriptor (tops-aqm does).
+ * except a DSA conduit with the MTK special tag. A TOPS program that hands
+ * each frame's PSE info back from its RX descriptor (tops-aqm does) can also
+ * serve the WDMA ports (Wi-Fi info) and the MTK-tagged GDMs (special-tag
+ * flag): those may be asked for explicitly (mtk_ppe_tops_ports_all()).
  */
 #define MTK_TOPS_WDMA_PORTS	(BIT(8) | BIT(9) | BIT(13))
+
+static u16 mtk_ppe_tops_ports_all(struct mtk_eth *eth)
+{
+	static const u8 gdm_port[] = { 1, 2, 15 };
+	u16 ports = MTK_TOPS_WDMA_PORTS;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(gdm_port) && i < MTK_MAX_DEVS; i++)
+		if (eth->netdev[i])
+			ports |= BIT(gdm_port[i]);
+
+	return ports;
+}
 
 u16 mtk_ppe_tops_ports(struct mtk_eth *eth)
 {
@@ -924,8 +937,7 @@ int mtk_ppe_tops_steer_set(struct mtk_eth *eth, const struct mtk_tops_sel *sel)
 {
 	int n = 0;
 
-	if (sel && (!sel->ports ||
-		    (sel->ports & ~(mtk_ppe_tops_ports(eth) | MTK_TOPS_WDMA_PORTS))))
+	if (sel && (!sel->ports || (sel->ports & ~mtk_ppe_tops_ports_all(eth))))
 		return -EINVAL;
 
 	mutex_lock(&mtk_tops_lock);
