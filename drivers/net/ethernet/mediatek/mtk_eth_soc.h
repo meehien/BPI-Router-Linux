@@ -18,6 +18,7 @@
 #include <linux/reset.h>
 #include <linux/rhashtable.h>
 #include <linux/dim.h>
+#include <net/pkt_cls.h>
 #include <linux/bitfield.h>
 #include <net/page_pool/types.h>
 #include <linux/bpf_trace.h>
@@ -1570,11 +1571,36 @@ struct mtk_qos_map {
 	s8	def;
 };
 
-/* struct mtk_qos -	QDMA queues and schedulers set up in debugfs (qos_*)
+#define MTK_QOS_TC_BANDS	8
+
+/* struct mtk_qos_tc -	a GMAC's QDMA setup made by offloaded tc qdiscs
+ * @tbf:		handle of the root TBF, 0 for none
+ * @tbf_kbps:		its rate as programmed
+ * @ets:		handle of the ETS qdisc, 0 for none (written last)
+ * @sched:		the scheduler both use, -1 for none
+ * @bands:		ETS bands, one queue each in @queue
+ * @strict:		the strict band, -1 for none
+ * @queue:		the QDMA queue of each band
+ * @priomap:		ETS priority (skb->priority & TC_PRIO_MAX) to band
+ */
+struct mtk_qos_tc {
+	u32	tbf;
+	u32	tbf_kbps;
+	u32	ets;
+	s8	sched;
+	u8	bands;
+	s8	strict;
+	s8	queue[MTK_QOS_TC_BANDS];
+	u8	priomap[TC_PRIO_MAX + 1];
+};
+
+/* struct mtk_qos -	QDMA queues and schedulers set up in debugfs (qos_*) or
+ *			by offloaded tc qdiscs
  * @lock:		serialises the setup
  * @queues:		queues set up, their QTX_SCH in @qtx_sch
  * @scheds:		schedulers with a rate, their 16 bit field in @sch
  * @map:		per GMAC (mac id) priority to queue map
+ * @tc:			per GMAC (mac id) setup of offloaded TBF / ETS
  */
 struct mtk_qos {
 	struct mutex		lock;	/* serialises the setup */
@@ -1583,6 +1609,7 @@ struct mtk_qos {
 	u8			scheds;
 	u16			sch[MTK_QOS_SCHED_NUM];
 	struct mtk_qos_map	map[MTK_MAX_DEVS];
+	struct mtk_qos_tc	tc[MTK_MAX_DEVS];
 };
 
 struct mtk_eth {
@@ -1860,6 +1887,10 @@ int mtk_qos_clear_queue(struct mtk_eth *eth, int q);
 int mtk_qos_set_sched(struct mtk_eth *eth, int sched, bool wfq, u32 kbps);
 int mtk_qos_set_map(struct mtk_eth *eth, struct net_device *dev, bool def,
 		    u32 prio, int q);
+int mtk_qos_setup_tc_tbf(struct net_device *dev,
+			 struct tc_tbf_qopt_offload *opt);
+int mtk_qos_setup_tc_ets(struct net_device *dev,
+			 struct tc_ets_qopt_offload *opt);
 u32 mtk_qos_read_sch(struct mtk_eth *eth, int sched);
 u32 mtk_qos_read_queue(struct mtk_eth *eth, int q);
 
