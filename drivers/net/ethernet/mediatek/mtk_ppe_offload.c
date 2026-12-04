@@ -768,6 +768,10 @@ int mtk_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
 	case TC_SETUP_BLOCK:
 	case TC_SETUP_FT:
 		return mtk_eth_setup_tc_block(dev, type_data);
+	case TC_SETUP_QDISC_TBF:
+		return mtk_qos_setup_tc_tbf(dev, type_data);
+	case TC_SETUP_QDISC_ETS:
+		return mtk_qos_setup_tc_ets(dev, type_data);
 	default:
 		return -EOPNOTSUPP;
 	}
