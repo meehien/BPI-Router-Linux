@@ -508,7 +508,19 @@
 #define RX_DMA_VTAG_V2		BIT(0)
 #define RX_DMA_L4_VALID_V2	BIT(2)
 
+#define MTK_TDMA_TX_BASE	0x6000
+#define MTK_TDMA_TX_CTX		0x6008
+#define MTK_TDMA_TX_DTX		0x600c
+#define MTK_TDMA_RX_BASE(x)	(0x6100 + 0x10 * (x))
+#define MTK_TDMA_RX_DRX(x)	(0x610c + 0x10 * (x))
 #define MTK_TDMA_GLO_CFG	0x6204
+#define MTK_TDMA_TX_EN		BIT(0)
+#define MTK_TDMA_TX_BUSY	BIT(1)
+#define MTK_TDMA_INT_STA	0x6220
+#define MTK_TDMA_TX_COHERENT	BIT(29)
+/* PSE output queue status 5: port 10 (TDMA) in bits 11:0, in pages */
+#define MTK_PSE_OQ_STA_P10(r)	((r)->pse_oq_sta + 0x14)
+#define MTK_PSE_OQ_P10_PAGES	GENMASK(11, 0)
 
 /* PDMA V2 descriptor rxd6 */
 #define RX_DMA_GET_FLUSH_RSN_V2	GENMASK(2, 0)
@@ -1688,8 +1700,10 @@ struct mtk_eth {
 		u8 adma_hang_count;
 		u8 tdma_rx_hang_count;
 		u8 tdma_tx_hang_count;
-		u32 pre_ipq10;
-		u32 pre_fsm;
+		bool tdma_hung;
+		u32 tdma_dtx;
+		u32 tdma_oq;
+		u32 tdma_drx;
 	} reset;
 };
 
