@@ -23,6 +23,7 @@
 #include <linux/netdevice.h>
 #include <linux/rtnetlink.h>
 #include <linux/ctype.h>
+#include <linux/hex.h>
 #include <linux/debugfs.h>
 #include <linux/of_mdio.h>
 #include <linux/of_address.h>
@@ -1008,6 +1009,64 @@ static const struct file_operations mtketh_qos_queue_fops = {
 	.release = single_release,
 };
 
+/* "<mac>": PPE flows of that MAC (source or destination) go to TOPS; "off" */
+static int mtketh_tops_steer_show(struct seq_file *m, void *private)
+{
+	struct mtk_eth *eth = m->private;
+
+	if (READ_ONCE(eth->tops_steer))
+		seq_printf(m, "%pM\n", eth->tops_steer_mac);
+	else
+		seq_puts(m, "off\n");
+	return 0;
+}
+
+static int mtketh_tops_steer_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, mtketh_tops_steer_show, inode->i_private);
+}
+
+static ssize_t mtketh_tops_steer_write(struct file *file, const char __user *ubuf,
+				       size_t count, loff_t *ppos)
+{
+	struct mtk_eth *eth = ((struct seq_file *)file->private_data)->private;
+	char buf[32];
+	u8 mac[ETH_ALEN];
+	int n;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	strim(buf);
+
+	if (!strcmp(buf, "off")) {
+		WRITE_ONCE(eth->tops_steer, false);
+		n = mtk_ppe_tops_steer_flush(eth, NULL);
+		dev_info(eth->dev, "TOPS steering off, %d entries rebind\n", n);
+		return count;
+	}
+	if (!mac_pton(buf, mac))
+		return -EINVAL;
+
+	WRITE_ONCE(eth->tops_steer, false);
+	mtk_ppe_tops_steer_flush(eth, NULL);
+	ether_addr_copy(eth->tops_steer_mac, mac);
+	WRITE_ONCE(eth->tops_steer, true);
+	n = mtk_ppe_tops_steer_flush(eth, mac);
+	dev_info(eth->dev, "TOPS steering %pM, %d entries rebind\n", mac, n);
+	return count;
+}
+
+static const struct file_operations mtketh_tops_steer_fops = {
+	.open = mtketh_tops_steer_open,
+	.read = seq_read,
+	.write = mtketh_tops_steer_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 static int mtketh_qos_map_show(struct seq_file *m, void *private)
 {
 	struct mtk_eth *eth = m->private;
@@ -1114,6 +1173,8 @@ int mtketh_debugfs_init(struct mtk_eth *eth)
 			    &mtketh_qos_queue_fops);
 	debugfs_create_file("qos_map", 0600, eth_debug.root, eth,
 			    &mtketh_qos_map_fops);
+	debugfs_create_file("tops_steer", 0600, eth_debug.root, eth,
+			    &mtketh_tops_steer_fops);
 	if (mt7530_exist(eth)) {
 		debugfs_create_file("mt7530sw_regs", 0444,
 				    eth_debug.root, eth,

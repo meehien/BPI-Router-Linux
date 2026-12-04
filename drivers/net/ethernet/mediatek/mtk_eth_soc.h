@@ -1672,6 +1672,9 @@ struct mtk_eth {
 	struct metadata_dst		*dsa_meta[MTK_MAX_DSA_PORTS];
 
 	struct mtk_ppe			*ppe[3];
+	/* TOPS steering (debugfs mtketh/tops_steer): flows of this MAC to TOPS */
+	bool				tops_steer;
+	u8				tops_steer_mac[ETH_ALEN];
 	struct rhashtable		flow_table;
 
 	struct bpf_prog			__rcu *prog;
