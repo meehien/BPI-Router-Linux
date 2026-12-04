@@ -735,7 +735,7 @@ static int mtk_cpufreq_tune_show(struct seq_file *m, void *v)
 
 	mutex_lock(&t->lock);
 	mtk_cpufreq_tune_snapshot(t);
-	seq_printf(m, "# %s, writes: \"<kHz> <uV>\" (%d-%d), \"<kHz> default\", \"reset\"\n",
+	seq_printf(m, "# %s, writes: \"<kHz> <uV>\" (%d-%d) or \"<kHz> default\", several separated by ';', or \"reset\"\n",
 		   dev_name(t->dev), t->min_volt, t->max_volt);
 	seq_puts(m, "# kHz      uV       default  flags\n");
 	for (i = 0; i < t->nr; i++) {
@@ -764,50 +764,88 @@ static int mtk_cpufreq_tune_set(struct mtk_cpufreq_tune *t, unsigned int i,
 	return ret;
 }
 
-static ssize_t mtk_cpufreq_tune_write(struct file *file,
-				      const char __user *ubuf, size_t count,
-				      loff_t *ppos)
+/* one "<kHz> <uV>" or "<kHz> default" entry: index and voltage, or -EINVAL */
+static int mtk_cpufreq_tune_parse(struct mtk_cpufreq_tune *t, char *entry,
+				  unsigned int *idx, unsigned long *volt)
 {
-	struct mtk_cpufreq_tune *t = file_inode(file)->i_private;
-	unsigned long khz, volt;
-	char buf[40], word[8];
+	unsigned long khz;
+	char word[8];
 	unsigned int i;
-	int ret = -EINVAL;
 
-	if (count >= sizeof(buf))
+	if (sscanf(entry, "%lu %7s", &khz, word) != 2)
 		return -EINVAL;
-	if (copy_from_user(buf, ubuf, count))
-		return -EFAULT;
-	buf[count] = '\0';
-
-	mutex_lock(&t->lock);
-	mtk_cpufreq_tune_snapshot(t);
-
-	if (sysfs_streq(buf, "reset")) {
-		for (i = 0, ret = 0; i < t->nr && !ret; i++)
-			ret = mtk_cpufreq_tune_set(t, i, t->volt[i]);
-		goto out;
-	}
-
-	if (sscanf(buf, "%lu %7s", &khz, word) != 2)
-		goto out;
 
 	for (i = 0; i < t->nr; i++)
 		if (t->freq[i] == khz * 1000)
 			break;
 	if (i == t->nr)
-		goto out;
+		return -EINVAL;
 
-	if (!strcmp(word, "default")) {
-		volt = t->volt[i];
-	} else if (kstrtoul(word, 10, &volt) ||
-		   volt < t->min_volt || volt > t->max_volt) {
+	if (!strcmp(word, "default"))
+		*volt = t->volt[i];
+	else if (kstrtoul(word, 10, volt) ||
+		 *volt < t->min_volt || *volt > t->max_volt)
+		return -EINVAL;
+
+	*idx = i;
+	return 0;
+}
+
+/*
+ * A write is "reset" or one or more entries separated by ';' (a whole table
+ * in one write, as systemd-tmpfiles can only write a path once). All entries
+ * are checked before any is applied, so a bad one changes nothing.
+ */
+static ssize_t mtk_cpufreq_tune_write(struct file *file,
+				      const char __user *ubuf, size_t count,
+				      loff_t *ppos)
+{
+	struct mtk_cpufreq_tune *t = file_inode(file)->i_private;
+	unsigned long volt[MTK_CPUFREQ_TUNE_MAX_OPPS];
+	unsigned int idx[MTK_CPUFREQ_TUNE_MAX_OPPS];
+	unsigned int i, n = 0;
+	char *buf, *cur, *entry;
+	int ret = 0;
+
+	if (count > 1024)
+		return -EINVAL;
+	buf = memdup_user_nul(ubuf, count);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+
+	mutex_lock(&t->lock);
+	mtk_cpufreq_tune_snapshot(t);
+
+	if (sysfs_streq(buf, "reset")) {
+		for (i = 0; i < t->nr && !ret; i++)
+			ret = mtk_cpufreq_tune_set(t, i, t->volt[i]);
 		goto out;
 	}
 
-	ret = mtk_cpufreq_tune_set(t, i, volt);
+	cur = buf;
+	while ((entry = strsep(&cur, ";\n"))) {
+		entry = strim(entry);
+		if (!*entry)
+			continue;
+		if (n == ARRAY_SIZE(idx)) {
+			ret = -EINVAL;
+			goto out;
+		}
+		ret = mtk_cpufreq_tune_parse(t, entry, &idx[n], &volt[n]);
+		if (ret)
+			goto out;
+		n++;
+	}
+	if (!n) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	for (i = 0; i < n && !ret; i++)
+		ret = mtk_cpufreq_tune_set(t, idx[i], volt[i]);
 out:
 	mutex_unlock(&t->lock);
+	kfree(buf);
 
 	return ret ? ret : count;
 }
