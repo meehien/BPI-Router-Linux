@@ -1009,15 +1009,21 @@ static const struct file_operations mtketh_qos_queue_fops = {
 	.release = single_release,
 };
 
-/* "<mac>": PPE flows of that MAC (source or destination) go to TOPS; "off" */
+/*
+ * "<mac>": arm steering of the PPE flows of that MAC (source or destination) to
+ * TOPS, active only while a TOPS program serves the TDMA (mtk_ppe_tops_consumer());
+ * "off"
+ */
 static int mtketh_tops_steer_show(struct seq_file *m, void *private)
 {
 	struct mtk_eth *eth = m->private;
 
 	if (READ_ONCE(eth->tops_steer))
-		seq_printf(m, "%pM\n", eth->tops_steer_mac);
+		seq_printf(m, "%pM", eth->tops_steer_mac);
 	else
-		seq_puts(m, "off\n");
+		seq_puts(m, "off");
+	seq_printf(m, ", TOPS consumer %s\n",
+		   mtk_ppe_tops_live() ? "live" : "none");
 	return 0;
 }
 
@@ -1042,20 +1048,16 @@ static ssize_t mtketh_tops_steer_write(struct file *file, const char __user *ubu
 	strim(buf);
 
 	if (!strcmp(buf, "off")) {
-		WRITE_ONCE(eth->tops_steer, false);
-		n = mtk_ppe_tops_steer_flush(eth, NULL);
-		dev_info(eth->dev, "TOPS steering off, %d entries rebind\n", n);
+		mtk_ppe_tops_steer_set(eth, NULL);
+		dev_info(eth->dev, "TOPS steering off\n");
 		return count;
 	}
 	if (!mac_pton(buf, mac))
 		return -EINVAL;
 
-	WRITE_ONCE(eth->tops_steer, false);
-	mtk_ppe_tops_steer_flush(eth, NULL);
-	ether_addr_copy(eth->tops_steer_mac, mac);
-	WRITE_ONCE(eth->tops_steer, true);
-	n = mtk_ppe_tops_steer_flush(eth, mac);
-	dev_info(eth->dev, "TOPS steering %pM, %d entries rebind\n", mac, n);
+	n = mtk_ppe_tops_steer_set(eth, mac);
+	dev_info(eth->dev, "TOPS steering armed for %pM (%s), %d entries rebind\n",
+		 mac, mtk_ppe_tops_live() ? "consumer live" : "waits for a TOPS consumer", n);
 	return count;
 }
 

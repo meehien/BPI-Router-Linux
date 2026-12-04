@@ -27,6 +27,9 @@
 #include <linux/string_choices.h>
 #include <linux/time.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
+#include <linux/iopoll.h>
+#include <linux/soc/mediatek/mtk_tops.h>
 #include <linux/wait.h>
 
 #include "npu/firmware.h"
@@ -37,6 +40,37 @@
 
 /* MCU_STATE_TRANS_TIMEOUT of the MediaTek driver for the INIT_DONE wait */
 #define NPU_INIT_TIMEOUT_MS		5000
+
+/*
+ * CORE_CTRL msg1 values of our own TOPS programs: the program serves the TDMA
+ * RX rings now (LIVE) or is about to stop (STOP). They drive
+ * mtk_ppe_tops_consumer(), which gates the PPE steering to TOPS.
+ */
+#define NPU_MSG_TOPS_LIVE		0x400
+#define NPU_MSG_TOPS_STOP		0x401
+
+/* netsys TDMA and the PSE output queue in front of it (port 10) */
+#define NPU_PHYS_BASE			0x09100000
+#define TDMA_RX_BASE(r)			(0x6100 + 0x10 * (r))
+#define TDMA_RX_CNT(r)			(0x6104 + 0x10 * (r))
+#define TDMA_RX_CRX(r)			(0x6108 + 0x10 * (r))
+#define TDMA_GLO_CFG			0x6204
+#define TDMA_GLO_TX_EN			BIT(0)
+#define TDMA_GLO_TX_BUSY		BIT(1)
+#define TDMA_GLO_RX_EN			BIT(2)
+#define TDMA_GLO_RX_BUSY		BIT(3)
+#define TDMA_PREF_TX_CFG		0x62d0
+#define TDMA_PREF_RX_CFG		0x62dc
+#define TDMA_PREF_EN			BIT(0)
+#define TDMA_PREF_BUSY			BIT(1)
+#define TDMA_WRBK_TX_CFG		0x6300
+#define TDMA_WRBK_RX_CFG		0x6344
+#define TDMA_WRBK_EN			BIT(30)
+#define TDMA_WRBK_BUSY			BIT(0)
+#define TDMA_RX_DDONE			BIT(31)
+#define TDMA_RX_LS0			BIT(30)
+#define TDMA_RX_BUF_LEN			1600
+#define PSE_OQ_STA_TDMA			0x01b8	/* pse_oq_sta + 24: port 10 */
 
 #define WDT_IRQ_STATUS			0x0140b0
 #define TOP_WDT_MODE			0x012000
@@ -136,6 +170,8 @@ struct mtk_npu {
 	unsigned int netsys_words;
 	u32 mem_off;			/* debugfs mem: what to read */
 	u32 mem_words;
+	struct work_struct tops_work;	/* consumer state to mtk_eth_soc */
+	int tops_want;			/* 1 live, 0 gone */
 };
 
 static inline u32 npu_read(u32 reg)
@@ -183,6 +219,10 @@ static enum mbox_msg_cnt npu_core_ctrl_msg(struct mailbox_dev *mdev,
 	n->last_msg[mdev->core][0] = msg->msg1;
 	n->last_msg[mdev->core][1] = msg->msg2;
 	n->msgs[mdev->core]++;
+	if (msg->msg1 == NPU_MSG_TOPS_LIVE || msg->msg1 == NPU_MSG_TOPS_STOP) {
+		WRITE_ONCE(n->tops_want, msg->msg1 == NPU_MSG_TOPS_LIVE);
+		schedule_work(&n->tops_work);
+	}
 	if (msg->msg1 == MCU_CMD_TYPE_INIT_DONE)
 		n->init_done |= BIT(mdev->core);
 	else
@@ -216,6 +256,8 @@ static irqreturn_t npu_wdt_irq(int irq, void *data)
 	spin_unlock(&n->lock);
 
 	dev_err(n->dev, "watchdog timeout, cores 0x%x\n", status);
+	WRITE_ONCE(n->tops_want, 0);
+	schedule_work(&n->tops_work);
 	wake_up(&n->wait);
 
 	return IRQ_HANDLED;
@@ -679,8 +721,99 @@ static void npu_mbox_unregister(struct mtk_npu *n)
 	unregister_mbox_dev(MBOX_RECV, &n->mgmt_mdev);
 }
 
+static void npu_tops_work(struct work_struct *work)
+{
+	struct mtk_npu *n = container_of(work, struct mtk_npu, tops_work);
+
+	mtk_ppe_tops_consumer(READ_ONCE(n->tops_want));
+}
+
+/*
+ * After the cores stopped: take what is left off the TDMA RX rings from the
+ * host until the PSE queue in front of the TDMA is empty, then switch the
+ * TDMA off in the order of the MediaTek driver. Packets left in that queue
+ * hold PSE buffers that every port shares (a WAN that stops receiving).
+ * Bounded: 1 s of draining, 10 ms per busy bit.
+ */
+static void npu_tdma_drain_stop(struct mtk_npu *n)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(1000);
+	u32 glo, oq, frames = 0, v;
+	int r, err = 0;
+
+	if (!n->netsys)
+		return;
+	glo = readl(n->netsys + TDMA_GLO_CFG);
+	if (!(glo & (TDMA_GLO_TX_EN | TDMA_GLO_RX_EN)))
+		return;
+
+	for (;;) {
+		u32 moved = 0;
+
+		for (r = 0; r < 4; r++) {
+			u32 base = readl(n->netsys + TDMA_RX_BASE(r));
+			u32 cnt = readl(n->netsys + TDMA_RX_CNT(r));
+			u32 crx = readl(n->netsys + TDMA_RX_CRX(r));
+
+			if (!cnt || cnt > 1024 || base < NPU_PHYS_BASE ||
+			    !npu_mem_valid(base - NPU_PHYS_BASE, cnt * 8))
+				continue;
+			for (;;) {
+				u32 i = (crx + 1) % cnt;
+				u32 d = base - NPU_PHYS_BASE + i * 32;
+
+				if (!(npu_read(d + 4) & TDMA_RX_DDONE))
+					break;
+				npu_write(d + 12, 0);
+				npu_write(d + 16, 0);
+				npu_write(d + 28, 0);
+				npu_write(d + 4, TDMA_RX_BUF_LEN << 8);
+				/* the descriptor before the index that hands it back */
+				wmb();
+				writel(i, n->netsys + TDMA_RX_CRX(r));
+				crx = i;
+				moved++;
+				frames++;
+			}
+		}
+		oq = readl(n->netsys + PSE_OQ_STA_TDMA) & GENMASK(23, 0);
+		if ((!moved && !oq) || time_after(jiffies, end))
+			break;
+		if (!moved)
+			usleep_range(100, 200);
+	}
+
+	writel(readl(n->netsys + TDMA_PREF_TX_CFG) & ~TDMA_PREF_EN,
+	       n->netsys + TDMA_PREF_TX_CFG);
+	writel(readl(n->netsys + TDMA_PREF_RX_CFG) & ~TDMA_PREF_EN,
+	       n->netsys + TDMA_PREF_RX_CFG);
+	err |= readl_poll_timeout(n->netsys + TDMA_PREF_TX_CFG, v,
+				  !(v & TDMA_PREF_BUSY), 10, 10000);
+	err |= readl_poll_timeout(n->netsys + TDMA_PREF_RX_CFG, v,
+				  !(v & TDMA_PREF_BUSY), 10, 10000);
+	err |= readl_poll_timeout(n->netsys + TDMA_GLO_CFG, v,
+				  !(v & TDMA_GLO_RX_BUSY), 10, 10000);
+	writel(readl(n->netsys + TDMA_GLO_CFG) & ~TDMA_GLO_RX_EN,
+	       n->netsys + TDMA_GLO_CFG);
+	err |= readl_poll_timeout(n->netsys + TDMA_GLO_CFG, v,
+				  !(v & TDMA_GLO_TX_BUSY), 10, 10000);
+	writel(readl(n->netsys + TDMA_GLO_CFG) & ~TDMA_GLO_TX_EN,
+	       n->netsys + TDMA_GLO_CFG);
+	writel(readl(n->netsys + TDMA_WRBK_TX_CFG) & ~TDMA_WRBK_EN,
+	       n->netsys + TDMA_WRBK_TX_CFG);
+	writel(readl(n->netsys + TDMA_WRBK_RX_CFG) & ~TDMA_WRBK_EN,
+	       n->netsys + TDMA_WRBK_RX_CFG);
+
+	dev_info(n->dev, "TDMA drained (%u frames, PSE port 10 queue %u) and stopped%s\n",
+		 frames, oq, err ? ", a busy bit did not clear" : "");
+}
+
 static void npu_teardown(struct mtk_npu *n)
 {
+	/* no steering to TOPS from here on, before the cores stop serving */
+	cancel_work_sync(&n->tops_work);
+	mtk_ppe_tops_consumer(false);
+
 	if (n->wdt_irq_on)
 		disable_irq(n->wdt_irq);
 	if (n->mbox_irq_on)
@@ -691,6 +824,9 @@ static void npu_teardown(struct mtk_npu *n)
 		n->running = false;
 		mtk_npu_fw_clean_up();
 	}
+	cancel_work_sync(&n->tops_work);
+	if (n->powered)
+		npu_tdma_drain_stop(n);
 
 	npu_mbox_unregister(n);
 	npu_power_off(n);
@@ -714,6 +850,7 @@ static int mtk_npu_probe(struct platform_device *pdev)
 
 	n->dev = dev;
 	spin_lock_init(&n->lock);
+	INIT_WORK(&n->tops_work, npu_tops_work);
 	init_waitqueue_head(&n->wait);
 	npu_mbox_init_devs(n);
 	platform_set_drvdata(pdev, n);
