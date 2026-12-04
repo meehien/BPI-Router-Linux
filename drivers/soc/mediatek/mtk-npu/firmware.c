@@ -107,7 +107,7 @@ struct npu_fw_part {
 
 struct npu_fw {
 	struct npu_fw_header hdr;
-	u8 data[0];
+	u8 data[];
 };
 
 struct npu_fw_attr {
@@ -374,6 +374,8 @@ static u32 mtk_npu_fw_get_boot_addr(struct npu_fw_part *part)
 
 	for (i = NPU_PART_TYPE_IRAM0; i < NPU_PART_TYPE_METADATA; i++) {
 		hdr = part->hdr[i];
+		if (!hdr)
+			continue;
 
 		if (le16_to_cpu(hdr->flags) & FW_PART_BOOT_OVERRIDE) {
 			boot_addr = npu_boot_configs[i].boot_addr;
@@ -391,6 +393,9 @@ static void __mtk_npu_fw_load_data(const struct npu_fw_part_hdr *phdr,
 				   u32 addr)
 {
 	int ofs;
+
+	if (!phdr || !payload)
+		return;
 
 	for (ofs = 0; ofs < le32_to_cpu(phdr->size); ofs += 0x4)
 		npu_write(addr + ofs, *(u32 *)(payload + ofs));
@@ -626,8 +631,8 @@ static int mtk_npu_fw_get_info(const struct npu_fw *tfw, struct npu_fw_part *par
 			goto err_out;
 		}
 
-		strncpy(attr->property, payload + kofs, klen);
-		strncpy(attr->value, payload + vofs, vlen);
+		memcpy(attr->property, payload + kofs, klen);
+		memcpy(attr->value, payload + vofs, vlen);
 	}
 
 	fw_info->git_commit_id = le64_to_cpu(FW_GIT_ID(tfw));
@@ -682,7 +687,7 @@ static int mtk_npu_fw_bring_up_core(const char *fw_path)
 {
 	const struct firmware *fw;
 	const struct npu_fw *tfw;
-	struct npu_fw_part part;
+	struct npu_fw_part part = {};
 	struct tm tm = {0};
 	int ret;
 
