@@ -6,6 +6,7 @@
 #include <linux/iopoll.h>
 #include <linux/etherdevice.h>
 #include <linux/platform_device.h>
+#include <linux/unaligned.h>
 #include <linux/if_ether.h>
 #include <linux/if_vlan.h>
 
@@ -684,6 +685,41 @@ void mtk_foe_entry_get_stats(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
 	spin_unlock_bh(&ppe_lock);
 }
 
+/* TPORT index that the PPE TPORT tables map to TOPS (port 10) on MT7988 */
+#define MTK_FOE_TPORT_TOPS		5
+
+static bool mtk_foe_entry_has_mac(struct mtk_eth *eth, struct mtk_foe_entry *e,
+				  const u8 *mac)
+{
+	struct mtk_foe_mac_info *l2 = mtk_foe_entry_l2(eth, e);
+	u32 hi = get_unaligned_be32(mac);
+	u16 lo = get_unaligned_be16(mac + 4);
+
+	return (l2->dest_mac_hi == hi && l2->dest_mac_lo == lo) ||
+	       (l2->src_mac_hi == hi && l2->src_mac_lo == lo);
+}
+
+/*
+ * The hardware copy of an entry of a steered MAC goes to TOPS. Only the
+ * table entry changes: the driver's own copy keeps the normal TPORT, so an
+ * entry rebinds the normal way once steering is off and the entry was
+ * invalidated (mtk_ppe_tops_steer_flush()).
+ */
+static void mtk_foe_entry_tops_steer(struct mtk_eth *eth,
+				     struct mtk_foe_entry *hwe)
+{
+	struct mtk_foe_mac_info *l2;
+
+	if (!READ_ONCE(eth->tops_steer) || !mtk_is_netsys_v3_or_greater(eth))
+		return;
+	if (!mtk_foe_entry_has_mac(eth, hwe, eth->tops_steer_mac))
+		return;
+
+	l2 = mtk_foe_entry_l2(eth, hwe);
+	l2->tport &= ~MTK_FOE_TPORT_IDX;
+	l2->tport |= FIELD_PREP(MTK_FOE_TPORT_IDX, MTK_FOE_TPORT_TOPS);
+}
+
 static void
 __mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_foe_entry *entry,
 		       u16 hash)
@@ -708,6 +744,7 @@ __mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_foe_entry *entry,
 
 	hwe = mtk_foe_get_entry(ppe, hash);
 	memcpy(&hwe->data, &entry->data, eth->soc->foe_entry_size - sizeof(hwe->ib1));
+	mtk_foe_entry_tops_steer(eth, hwe);
 	wmb();
 	hwe->ib1 = entry->ib1;
 
@@ -736,6 +773,54 @@ void mtk_foe_entry_clear(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
 	__mtk_foe_entry_clear(ppe, entry, true);
 	hlist_del_init(&entry->list);
 	spin_unlock_bh(&ppe_lock);
+}
+
+/*
+ * Invalidate the bound table entries that go to TOPS (mac NULL) or that
+ * carry mac, in every PPE: they rebind with the next packet, through
+ * __mtk_foe_entry_commit() and the steering state of that moment.
+ * Returns how many entries were invalidated.
+ */
+int mtk_ppe_tops_steer_flush(struct mtk_eth *eth, const u8 *mac)
+{
+	int i, n = 0;
+	u32 h;
+
+	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++) {
+		struct mtk_ppe *ppe = eth->ppe[i];
+		bool hit = false;
+
+		if (!ppe)
+			continue;
+
+		spin_lock_bh(&ppe_lock);
+		for (h = 0; h < MTK_PPE_ENTRIES; h++) {
+			struct mtk_foe_entry *hwe = mtk_foe_get_entry(ppe, h);
+			struct mtk_foe_mac_info *l2;
+
+			if (FIELD_GET(MTK_FOE_IB1_STATE, hwe->ib1) !=
+			    MTK_FOE_STATE_BIND)
+				continue;
+			l2 = mtk_foe_entry_l2(eth, hwe);
+			if (mac ? !mtk_foe_entry_has_mac(eth, hwe, mac) :
+			    FIELD_GET(MTK_FOE_TPORT_IDX, l2->tport) !=
+			    MTK_FOE_TPORT_TOPS)
+				continue;
+
+			hwe->ib1 &= ~MTK_FOE_IB1_STATE;
+			hwe->ib1 |= FIELD_PREP(MTK_FOE_IB1_STATE,
+					       MTK_FOE_STATE_INVALID);
+			hit = true;
+			n++;
+		}
+		if (hit) {
+			dma_wmb();
+			mtk_ppe_cache_clear(ppe);
+		}
+		spin_unlock_bh(&ppe_lock);
+	}
+
+	return n;
 }
 
 static int
