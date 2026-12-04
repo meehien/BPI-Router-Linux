@@ -786,15 +786,20 @@ void mtk_foe_entry_clear(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
 }
 
 /*
- * Invalidate the bound table entries that go to TOPS (mac NULL) or that
- * carry mac, in every PPE: they rebind with the next packet, through
- * __mtk_foe_entry_commit() and the steering state of that moment.
- * Returns how many entries were invalidated.
+ * Switch the bound table entries of mac to TOPS (mac set), or the entries that
+ * go to TOPS back to their normal TPORT (mac NULL), in place in every PPE: no
+ * entry is invalidated, so a flow changes path with its next packet instead
+ * of after a rebind (bridged flows can take seconds to bind again). The normal
+ * TPORT is the one mtk_foe_entry_set_queue() gives: 1 with a queue (PSE_QOS),
+ * else 0. Returns how many entries were switched.
  */
 int mtk_ppe_tops_steer_flush(struct mtk_eth *eth, const u8 *mac)
 {
 	int i, n = 0;
 	u32 h;
+
+	if (!mtk_is_netsys_v3_or_greater(eth))
+		return 0;
 
 	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++) {
 		struct mtk_ppe *ppe = eth->ppe[i];
@@ -807,19 +812,26 @@ int mtk_ppe_tops_steer_flush(struct mtk_eth *eth, const u8 *mac)
 		for (h = 0; h < MTK_PPE_ENTRIES; h++) {
 			struct mtk_foe_entry *hwe = mtk_foe_get_entry(ppe, h);
 			struct mtk_foe_mac_info *l2;
+			u16 tport;
 
 			if (FIELD_GET(MTK_FOE_IB1_STATE, hwe->ib1) !=
 			    MTK_FOE_STATE_BIND)
 				continue;
 			l2 = mtk_foe_entry_l2(eth, hwe);
-			if (mac ? !mtk_foe_entry_has_mac(eth, hwe, mac) :
-			    FIELD_GET(MTK_FOE_TPORT_IDX, l2->tport) !=
-			    MTK_FOE_TPORT_TOPS)
-				continue;
+			if (mac) {
+				if (!mtk_foe_entry_has_mac(eth, hwe, mac))
+					continue;
+				tport = MTK_FOE_TPORT_TOPS;
+			} else {
+				if (FIELD_GET(MTK_FOE_TPORT_IDX, l2->tport) !=
+				    MTK_FOE_TPORT_TOPS)
+					continue;
+				tport = (*mtk_foe_entry_ib2(eth, hwe) &
+					 MTK_FOE_IB2_PSE_QOS_V2) ? 1 : 0;
+			}
 
-			hwe->ib1 &= ~MTK_FOE_IB1_STATE;
-			hwe->ib1 |= FIELD_PREP(MTK_FOE_IB1_STATE,
-					       MTK_FOE_STATE_INVALID);
+			l2->tport &= ~MTK_FOE_TPORT_IDX;
+			l2->tport |= FIELD_PREP(MTK_FOE_TPORT_IDX, tport);
 			hit = true;
 			n++;
 		}
@@ -834,9 +846,9 @@ int mtk_ppe_tops_steer_flush(struct mtk_eth *eth, const u8 *mac)
 }
 
 /*
- * Arm steering for mac (NULL: disarm). Entries that went to TOPS rebind the
- * normal way; with a live TOPS consumer, the entries of mac rebind through
- * TOPS. Returns how many entries were invalidated for mac.
+ * Arm steering for mac (NULL: disarm). Entries that went to TOPS go back to
+ * their normal TPORT; with a live TOPS consumer, the entries of mac switch to
+ * TOPS. Returns how many entries were switched to TOPS.
  */
 int mtk_ppe_tops_steer_set(struct mtk_eth *eth, const u8 *mac)
 {
@@ -877,7 +889,7 @@ void mtk_ppe_tops_consumer(bool live)
 	mutex_unlock(&mtk_tops_lock);
 
 	if (eth)
-		dev_info(eth->dev, "TOPS consumer %s, %d entries rebind\n",
+		dev_info(eth->dev, "TOPS consumer %s, %d entries switched\n",
 			 live ? "live" : "gone", n);
 }
 EXPORT_SYMBOL_GPL(mtk_ppe_tops_consumer);
