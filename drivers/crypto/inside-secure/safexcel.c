@@ -28,6 +28,10 @@ static u32 max_rings = EIP197_MAX_RINGS;
 module_param(max_rings, uint, 0644);
 MODULE_PARM_DESC(max_rings, "Maximum number of rings to use.");
 
+static int priority = SAFEXCEL_CRA_PRIORITY;
+module_param(priority, int, 0444);
+MODULE_PARM_DESC(priority, "Crypto API priority of all algorithms (default 300). Below the priority of the CPU's own drivers the engine is only used when it is asked for by driver name.");
+
 static void eip197_trc_cache_setupvirt(struct safexcel_crypto_priv *priv)
 {
 	int i;
@@ -1270,12 +1274,16 @@ static int safexcel_register_algorithms(struct safexcel_crypto_priv *priv)
 			/* No, so don't register this ciphersuite */
 			continue;
 
-		if (safexcel_algs[i]->type == SAFEXCEL_ALG_TYPE_SKCIPHER)
+		if (safexcel_algs[i]->type == SAFEXCEL_ALG_TYPE_SKCIPHER) {
+			safexcel_algs[i]->alg.skcipher.base.cra_priority = priority;
 			ret = crypto_register_skcipher(&safexcel_algs[i]->alg.skcipher);
-		else if (safexcel_algs[i]->type == SAFEXCEL_ALG_TYPE_AEAD)
+		} else if (safexcel_algs[i]->type == SAFEXCEL_ALG_TYPE_AEAD) {
+			safexcel_algs[i]->alg.aead.base.cra_priority = priority;
 			ret = crypto_register_aead(&safexcel_algs[i]->alg.aead);
-		else
+		} else {
+			safexcel_algs[i]->alg.ahash.halg.base.cra_priority = priority;
 			ret = crypto_register_ahash(&safexcel_algs[i]->alg.ahash);
+		}
 
 		if (ret)
 			goto fail;
