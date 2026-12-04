@@ -93,6 +93,59 @@ module_param(fw_offload, charp, 0444);
 MODULE_PARM_DESC(fw_offload,
 		 "image for the four offload cores (default " NPU_OFFLOAD_IMG ")");
 
+/*
+ * aqm: run the TOPS AQM (tops-aqm images, fw_mgmt/fw_offload) as a service:
+ * configure and start it after the boot, steer every flow to the allowed GDM
+ * ports through it, and restart it when it stops working (its heartbeat in
+ * the management core's DTCM stops, the watchdog fires, or it reports a TX
+ * fault it could not clear). Rates in kbit/s; 0 leaves a firmware default.
+ */
+static bool aqm;
+module_param(aqm, bool, 0444);
+MODULE_PARM_DESC(aqm, "run the TOPS AQM as a service (images in fw_mgmt/fw_offload)");
+
+static unsigned int aqm_wan_port;
+module_param(aqm_wan_port, uint, 0444);
+MODULE_PARM_DESC(aqm_wan_port, "PSE port of the WAN GDM (1 GDM1, 2 GDM2, 15 GDM3), required with aqm");
+
+static unsigned int aqm_rate_up;
+module_param(aqm_rate_up, uint, 0444);
+MODULE_PARM_DESC(aqm_rate_up, "upload pacing in kbit/s, just under the line (0: no pacing)");
+
+static unsigned int aqm_rate_down;
+module_param(aqm_rate_down, uint, 0444);
+MODULE_PARM_DESC(aqm_rate_down, "download pacing in kbit/s, just under the line (0: no pacing)");
+
+static unsigned int aqm_features = 31;
+module_param(aqm_features, uint, 0444);
+MODULE_PARM_DESC(aqm_features, "1 ECN, 2 L4S, 4 ACK filter up, 8 ACK filter down, 16 per-device fairness (default 31)");
+
+static unsigned int aqm_cap;
+module_param(aqm_cap, uint, 0444);
+MODULE_PARM_DESC(aqm_cap, "frames both directions may queue (0: firmware default)");
+
+static unsigned int aqm_target_us;
+module_param(aqm_target_us, uint, 0444);
+MODULE_PARM_DESC(aqm_target_us, "CoDel target in us (0: firmware default)");
+
+static unsigned int aqm_interval_us;
+module_param(aqm_interval_us, uint, 0444);
+MODULE_PARM_DESC(aqm_interval_us, "CoDel interval in us (0: firmware default)");
+
+static unsigned int aqm_l4s_us;
+module_param(aqm_l4s_us, uint, 0444);
+MODULE_PARM_DESC(aqm_l4s_us, "L4S marking step in us (0: firmware default)");
+
+static unsigned int aqm_ports;
+module_param(aqm_ports, uint, 0444);
+MODULE_PARM_DESC(aqm_ports, "PSE ports whose flows go through the AQM, a mask (0: every port mtk_eth_soc allows)");
+
+/* the AQM heartbeat (milliseconds while it runs): word 126 of the management DTCM */
+#define AQM_HEARTBEAT			(TOP_CORE_M_DTCM + 126 * 4)
+#define AQM_CMD_TIMEOUT_MS		2000
+#define AQM_STALL_CHECKS		3
+#define AQM_MAX_FAILS			5
+
 static bool wait_init = true;
 module_param(wait_init, bool, 0444);
 MODULE_PARM_DESC(wait_init,
@@ -174,6 +227,14 @@ struct mtk_npu {
 	u32 mem_words;
 	struct work_struct tops_work;	/* consumer state to mtk_eth_soc */
 	int tops_want;			/* 1 live, 0 gone */
+	/* aqm: the supervisor (npu_aqm_work) */
+	struct delayed_work aqm_work;
+	bool aqm_running;
+	bool aqm_gave_up;		/* the program could not clear a TX fault */
+	u32 aqm_hb;
+	unsigned int aqm_stall;
+	unsigned long aqm_fail_at[AQM_MAX_FAILS];
+	unsigned int aqm_fails;
 };
 
 static inline u32 npu_read(u32 reg)
@@ -225,6 +286,10 @@ static enum mbox_msg_cnt npu_core_ctrl_msg(struct mailbox_dev *mdev,
 		WRITE_ONCE(n->tops_want, msg->msg1 == NPU_MSG_TOPS_LIVE);
 		schedule_work(&n->tops_work);
 	}
+	if (aqm && msg->msg1 == NPU_MSG_TOPS_STOP && msg->msg2 == 1) {
+		WRITE_ONCE(n->aqm_gave_up, true);
+		mod_delayed_work(system_wq, &n->aqm_work, 0);
+	}
 	if (msg->msg1 == MCU_CMD_TYPE_INIT_DONE)
 		n->init_done |= BIT(mdev->core);
 	else
@@ -253,6 +318,15 @@ static irqreturn_t npu_wdt_irq(int irq, void *data)
 			npu_write(CLUST_WDT_MODE(i),
 				  npu_read(CLUST_WDT_MODE(i)) | WDT_MODE_KEY);
 
+	/*
+	 * Cores held in reset do not reload their watchdogs any more: that is
+	 * not a fault, and it must not cut the AQM back-off short.
+	 */
+	if (!READ_ONCE(n->running)) {
+		dev_dbg(n->dev, "watchdog of stopped cores 0x%x\n", status);
+		return IRQ_HANDLED;
+	}
+
 	spin_lock(&n->lock);
 	n->wdt_cores |= status;
 	spin_unlock(&n->lock);
@@ -260,6 +334,8 @@ static irqreturn_t npu_wdt_irq(int irq, void *data)
 	dev_err(n->dev, "watchdog timeout, cores 0x%x\n", status);
 	WRITE_ONCE(n->tops_want, 0);
 	schedule_work(&n->tops_work);
+	if (aqm)
+		mod_delayed_work(system_wq, &n->aqm_work, 0);
 	wake_up(&n->wait);
 
 	return IRQ_HANDLED;
@@ -598,27 +674,11 @@ static ssize_t npu_mem_write(struct file *file, const char __user *ubuf,
 	return count;
 }
 
-/*
- * write "<core> <msg1> [msg2]" (core 0-3 offload, 4 management): a CORE_CTRL
- * message from the host. For images of our own only: the MediaTek firmware
- * takes msg1 as an MCU command.
- */
-static ssize_t npu_send_write(struct file *file, const char __user *ubuf,
-			      size_t count, loff_t *ppos)
+/* a CORE_CTRL message from the host to one core; -EBUSY while it has not taken the last one */
+static int npu_send(struct mtk_npu *n, u32 core, u32 msg1, u32 msg2)
 {
-	struct mtk_npu *n = file->private_data;
-	u32 core, msg1, msg2 = 0, set, msg;
-	char buf[48];
+	u32 set, msg;
 
-	if (count >= sizeof(buf))
-		return -EINVAL;
-	if (copy_from_user(buf, ubuf, count))
-		return -EFAULT;
-	buf[count] = '\0';
-
-	if (sscanf(buf, "%u %i %i", &core, &msg1, &msg2) < 2 ||
-	    core >= CORE_NPU_NUM)
-		return -EINVAL;
 	if (!n->running)
 		return -ENODEV;
 
@@ -629,7 +689,6 @@ static ssize_t npu_send_write(struct file *file, const char __user *ubuf,
 		set = NPU_CLUST0_AP_TO_CX_CMD_SET(core);
 		msg = NPU_CLUST0_AP_TO_CX_MSG_N(core, 0);
 	}
-	/* the core has not taken the last one yet */
 	if (npu_read(set))
 		return -EBUSY;
 
@@ -638,7 +697,35 @@ static ssize_t npu_send_write(struct file *file, const char __user *ubuf,
 	npu_write(msg + 0x8, msg2);
 	npu_write(set, BIT(MBOX_AP2CM_CMD_CORE_CTRL));
 
-	return count;
+	return 0;
+}
+
+/*
+ * write "<core> <msg1> [msg2]" (core 0-3 offload, 4 management): a CORE_CTRL
+ * message from the host. For images of our own only: the MediaTek firmware
+ * takes msg1 as an MCU command.
+ */
+static ssize_t npu_send_write(struct file *file, const char __user *ubuf,
+			      size_t count, loff_t *ppos)
+{
+	struct mtk_npu *n = file->private_data;
+	u32 core, msg1, msg2 = 0;
+	char buf[48];
+	int ret;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+
+	if (sscanf(buf, "%u %i %i", &core, &msg1, &msg2) < 2 ||
+	    core >= CORE_NPU_NUM)
+		return -EINVAL;
+
+	ret = npu_send(n, core, msg1, msg2);
+
+	return ret ? ret : count;
 }
 
 static const struct file_operations npu_send_fops = {
@@ -810,9 +897,176 @@ static void npu_tdma_drain_stop(struct mtk_npu *n)
 		 frames, oq, err ? ", a busy bit did not clear" : "");
 }
 
+static bool npu_mgmt_answered(struct mtk_npu *n, u32 before, u32 cmd)
+{
+	unsigned long flags;
+	bool done;
+
+	spin_lock_irqsave(&n->lock, flags);
+	done = n->msgs[CORE_MGMT] != before &&
+	       n->last_msg[CORE_MGMT][0] == 0x300 + cmd;
+	spin_unlock_irqrestore(&n->lock, flags);
+
+	return done;
+}
+
+/* one command to the AQM program on the management core; its answer in *reply */
+static int npu_mgmt_cmd(struct mtk_npu *n, u32 cmd, u32 arg, u32 *reply)
+{
+	unsigned long flags;
+	u32 before, set;
+	int ret;
+
+	ret = readl_poll_timeout(npu.base + NPU_TOP_AP_TO_CM_CMD_SET, set, !set,
+				 100, 100 * USEC_PER_MSEC);
+	if (ret)
+		return ret;
+
+	spin_lock_irqsave(&n->lock, flags);
+	before = n->msgs[CORE_MGMT];
+	spin_unlock_irqrestore(&n->lock, flags);
+
+	ret = npu_send(n, CORE_MGMT, cmd, arg);
+	if (ret)
+		return ret;
+	if (!wait_event_timeout(n->wait, npu_mgmt_answered(n, before, cmd),
+				msecs_to_jiffies(AQM_CMD_TIMEOUT_MS)))
+		return -ETIMEDOUT;
+
+	spin_lock_irqsave(&n->lock, flags);
+	*reply = n->last_msg[CORE_MGMT][1];
+	spin_unlock_irqrestore(&n->lock, flags);
+
+	return 0;
+}
+
+/* configure the AQM program from the module parameters and start it (it reports LIVE itself) */
+static int npu_aqm_start(struct mtk_npu *n)
+{
+	const struct {
+		u32 cmd;
+		u32 arg;
+		bool always;
+	} cfg[] = {
+		{ 0x10, aqm_wan_port, true },
+		{ 0x11, aqm_rate_up, true },
+		{ 0x12, aqm_rate_down, true },
+		{ 0x13, aqm_target_us, false },
+		{ 0x14, aqm_interval_us, false },
+		{ 0x15, aqm_l4s_us, false },
+		{ 0x16, aqm_features, true },
+		{ 0x18, aqm_cap, false },
+		{ 0x20, 0, true },
+	};
+	u32 reply;
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(cfg); i++) {
+		if (!cfg[i].always && !cfg[i].arg)
+			continue;
+		ret = npu_mgmt_cmd(n, cfg[i].cmd, cfg[i].arg, &reply);
+		if (ret || reply) {
+			dev_err(n->dev, "AQM command 0x%x (0x%x): %s 0x%x\n",
+				cfg[i].cmd, cfg[i].arg,
+				ret ? "error" : "answer", ret ? ret : reply);
+			return ret ? ret : -EIO;
+		}
+	}
+	n->aqm_hb = npu_read(AQM_HEARTBEAT);
+	n->aqm_stall = 0;
+	WRITE_ONCE(n->aqm_gave_up, false);
+
+	return 0;
+}
+
+/*
+ * The AQM stopped working: no more steering to TOPS (the traffic goes on in
+ * the PPE without the AQM), cores stopped, port 10 drained, TDMA off. The next
+ * start resets the TDMA itself (tops-aqm start()).
+ */
+static void npu_aqm_stop(struct mtk_npu *n)
+{
+	mtk_ppe_tops_consumer(false);
+	if (n->running) {
+		npu_stop_cores();
+		n->running = false;
+		mtk_npu_fw_clean_up();
+	}
+	npu_tdma_drain_stop(n);
+	n->aqm_running = false;
+}
+
+/*
+ * The AQM supervisor: start (or restart) the program, then check it every
+ * second. A restart waits 10 s, 60 s, then 10 min; after AQM_MAX_FAILS
+ * failures within an hour the AQM stays off (the traffic is not affected).
+ */
+static void npu_aqm_work(struct work_struct *work)
+{
+	struct mtk_npu *n = container_of(to_delayed_work(work), struct mtk_npu,
+					 aqm_work);
+	static const unsigned int backoff_s[] = { 10, 60, 600 };
+	const char *why = NULL;
+	unsigned int recent = 0, i;
+	int ret;
+
+	if (n->aqm_running) {
+		u32 hb = npu_read(AQM_HEARTBEAT);
+
+		n->aqm_stall = hb == n->aqm_hb ? n->aqm_stall + 1 : 0;
+		n->aqm_hb = hb;
+		if (READ_ONCE(n->wdt_cores))
+			why = "watchdog";
+		else if (READ_ONCE(n->aqm_gave_up))
+			why = "TX fault it could not clear";
+		else if (n->aqm_stall >= AQM_STALL_CHECKS)
+			why = "heartbeat stopped";
+		if (!why) {
+			schedule_delayed_work(&n->aqm_work, HZ);
+			return;
+		}
+		dev_err(n->dev, "AQM: %s, steering off, restarting\n", why);
+		npu_aqm_stop(n);
+		goto failed;
+	}
+
+	if (!n->running) {
+		ret = npu_boot(n);
+		if (ret)
+			goto failed;
+	}
+	ret = npu_aqm_start(n);
+	if (ret) {
+		npu_aqm_stop(n);
+		goto failed;
+	}
+	n->aqm_running = true;
+	dev_info(n->dev, "AQM running: WAN port %u, up %u down %u kbit/s, features 0x%x\n",
+		 aqm_wan_port, aqm_rate_up, aqm_rate_down, aqm_features);
+	schedule_delayed_work(&n->aqm_work, HZ);
+	return;
+
+failed:
+	n->aqm_fail_at[n->aqm_fails++ % AQM_MAX_FAILS] = jiffies;
+	for (i = 0; i < AQM_MAX_FAILS && i < n->aqm_fails; i++)
+		if (time_before(jiffies, n->aqm_fail_at[i] + 3600 * HZ))
+			recent++;
+	if (recent >= AQM_MAX_FAILS) {
+		dev_err(n->dev, "AQM: %u failures within an hour, it stays off\n",
+			recent);
+		return;
+	}
+	schedule_delayed_work(&n->aqm_work,
+			      backoff_s[min_t(unsigned int, recent - 1,
+					      ARRAY_SIZE(backoff_s) - 1)] * HZ);
+}
+
 static void npu_teardown(struct mtk_npu *n)
 {
 	/* no steering to TOPS from here on, before the cores stop serving */
+	cancel_delayed_work_sync(&n->aqm_work);
+	if (aqm)
+		mtk_ppe_tops_steer_any(0, false);
 	cancel_work_sync(&n->tops_work);
 	mtk_ppe_tops_consumer(false);
 
@@ -853,6 +1107,7 @@ static int mtk_npu_probe(struct platform_device *pdev)
 	n->dev = dev;
 	spin_lock_init(&n->lock);
 	INIT_WORK(&n->tops_work, npu_tops_work);
+	INIT_DELAYED_WORK(&n->aqm_work, npu_aqm_work);
 	init_waitqueue_head(&n->wait);
 	npu_mbox_init_devs(n);
 	platform_set_drvdata(pdev, n);
@@ -923,10 +1178,25 @@ static int mtk_npu_probe(struct platform_device *pdev)
 		dev_info(dev, "memory test passed in %lld us\n",
 			 ktime_us_delta(ktime_get(), start));
 
+	if (aqm) {
+		if (!load_fw || (aqm_wan_port != 1 && aqm_wan_port != 2 &&
+				 aqm_wan_port != 15)) {
+			dev_err(dev, "aqm needs load_fw and aqm_wan_port 1, 2 or 15\n");
+			ret = -EINVAL;
+			goto err_teardown;
+		}
+		/* armed now, active once the program reports LIVE */
+		ret = mtk_ppe_tops_steer_any(aqm_ports, true);
+		if (ret < 0)
+			dev_err(dev, "AQM: steering not armed: %d\n", ret);
+	}
+
 	if (load_fw) {
 		ret = npu_boot(n);
-		if (ret)
+		if (ret && !aqm)
 			goto err_teardown;
+		if (aqm)
+			schedule_delayed_work(&n->aqm_work, 0);
 	}
 
 	n->dbg = debugfs_create_dir("mtk-npu", NULL);
