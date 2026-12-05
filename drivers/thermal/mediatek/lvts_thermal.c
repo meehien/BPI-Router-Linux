@@ -102,6 +102,11 @@
 #define LVTS_MSR_READ_TIMEOUT_US	400
 #define LVTS_MSR_READ_WAIT_US		(LVTS_MSR_READ_TIMEOUT_US / 2)
 
+/* MSRCTL1 bits 10, 7 and 0: state of the bus to the sensing devices, 0 = idle */
+#define LVTS_BUS_STATUS			(BIT(10) | BIT(7) | BIT(0))
+#define LVTS_DEVICE_ACCESS_START	BIT(24)
+#define LVTS_BUS_IDLE_TIMEOUT_US	200
+
 #define LVTS_MINIMUM_THRESHOLD		20000
 
 #define LVTS_MAX_CAL_OFFSETS		3
@@ -160,6 +165,7 @@ struct lvts_data {
 	int gt_calib_bit_offset;
 	unsigned int def_calibration;
 	u16 msr_offset;
+	bool bus_status;	/* MSRCTL1 shows when a configuration command is done */
 };
 
 struct lvts_sensor {
@@ -1031,17 +1037,48 @@ static void lvts_ctrl_monitor_enable(struct device *dev, struct lvts_ctrl *lvts_
  * each write in the configuration register must be separated by a
  * delay of 2 us.
  */
-static void lvts_write_config(struct lvts_ctrl *lvts_ctrl, const u32 *cmds, int nr_cmds)
+static int lvts_write_config(struct device *dev, struct lvts_ctrl *lvts_ctrl,
+			     const u32 *cmds, int nr_cmds)
 {
-	int i;
+	u32 value;
+	int i, ret;
 
 	/*
-	 * Configuration register
+	 * Configuration register: each command goes out to the sensing devices
+	 * over the sensor bus. A command written while the previous one is still
+	 * on the bus is lost, and the sensing device then stays half configured
+	 * until the next boot, with readings that are valid but on a wrong scale.
+	 * Where the controller shows the bus state, wait until it has cleared
+	 * DEVICE_ACCESS_START, which it does when the access transaction is
+	 * done, and then until the bus is idle.
 	 */
 	for (i = 0; i < nr_cmds; i++) {
 		writel(cmds[i], LVTS_CONFIG(lvts_ctrl->base));
-		usleep_range(2, 4);
+		if (!lvts_ctrl->lvts_data->bus_status) {
+			usleep_range(2, 4);
+			continue;
+		}
+
+		ret = readl_poll_timeout(LVTS_CONFIG(lvts_ctrl->base), value,
+					 !(value & LVTS_DEVICE_ACCESS_START), 2,
+					 LVTS_BUS_IDLE_TIMEOUT_US);
+		if (ret) {
+			dev_err(dev, "sensor bus command 0x%08x not done (CONFIG 0x%08x)\n",
+				cmds[i], value);
+			return ret;
+		}
+
+		ret = readl_poll_timeout(LVTS_MSRCTL1(lvts_ctrl->base), value,
+					 !(value & LVTS_BUS_STATUS), 2,
+					 LVTS_BUS_IDLE_TIMEOUT_US);
+		if (ret) {
+			dev_err(dev, "sensor bus still busy after command 0x%08x (MSRCTL1 0x%08x)\n",
+				cmds[i], value);
+			return ret;
+		}
 	}
+
+	return 0;
 }
 
 static int lvts_irq_init(struct lvts_ctrl *lvts_ctrl)
@@ -1116,8 +1153,11 @@ static int lvts_ctrl_connect(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 {
 	const struct lvts_data *lvts_data = lvts_ctrl->lvts_data;
 	u32 id;
+	int ret;
 
-	lvts_write_config(lvts_ctrl, lvts_data->conn_cmd, lvts_data->num_conn_cmd);
+	ret = lvts_write_config(dev, lvts_ctrl, lvts_data->conn_cmd, lvts_data->num_conn_cmd);
+	if (ret)
+		return ret;
 
 	/*
 	 * LVTS_ID : Get ID and status of the thermal controller
@@ -1127,7 +1167,15 @@ static int lvts_ctrl_connect(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 	 * 0-5	: thermal controller id
 	 *   7	: thermal controller connection is valid
 	 */
-	id = readl(LVTS_ID(lvts_ctrl->base));
+	if (lvts_data->bus_status) {
+		ret = readl_poll_timeout(LVTS_ID(lvts_ctrl->base), id, id & BIT(7),
+					 2, LVTS_BUS_IDLE_TIMEOUT_US);
+		if (ret)
+			dev_err(dev,
+				"no valid connection to the sensing devices (ID 0x%08x)\n", id);
+	} else {
+		id = readl(LVTS_ID(lvts_ctrl->base));
+	}
 	if (!(id & BIT(7)))
 		return -EIO;
 
@@ -1138,9 +1186,7 @@ static int lvts_ctrl_initialize(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 {
 	const struct lvts_data *lvts_data = lvts_ctrl->lvts_data;
 
-	lvts_write_config(lvts_ctrl, lvts_data->init_cmd, lvts_data->num_init_cmd);
-
-	return 0;
+	return lvts_write_config(dev, lvts_ctrl, lvts_data->init_cmd, lvts_data->num_init_cmd);
 }
 
 static int lvts_ctrl_calibrate(struct device *dev, struct lvts_ctrl *lvts_ctrl)
@@ -2039,6 +2085,7 @@ static const struct lvts_data mt7987_lvts_ap_data = {
 	.temp_offset	= LVTS_COEFF_B_MT7987,
 	.gt_calib_bit_offset = 32,
 	.def_calibration = 19380,
+	.bus_status	= true,
 };
 
 static const struct lvts_data mt7988_lvts_ap_data = {
@@ -2053,6 +2100,7 @@ static const struct lvts_data mt7988_lvts_ap_data = {
 	.gt_calib_bit_offset = 24,
 	.num_cal_offsets = LVTS_NUM_CAL_OFFSETS_MT7988,
 	.ops = &lvts_platform_ops_mt7988,
+	.bus_status	= true,
 };
 
 static const struct lvts_data mt8186_lvts_data = {
