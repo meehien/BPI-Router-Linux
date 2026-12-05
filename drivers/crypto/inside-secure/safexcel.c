@@ -1598,7 +1598,8 @@ static int safexcel_probe_generic(void *pdev,
 
 	/* Get supported algorithms from EIP96 transform engine */
 	priv->hwconfig.algo_flags = readl(EIP197_PE(priv) +
-				    EIP197_PE_EIP96_OPTIONS(0));
+				    EIP197_PE_EIP96_OPTIONS(0)) &
+				    ~priv->data->algo_unsupported;
 
 	/* Print single info line describing what we just detected */
 	dev_info(priv->dev, "EIP%d:%x(%d,%d,%d,%d)-HIA:%x(%d,%d,%d),PE:%x/%x(alg:%08x)/%x/%x/%x\n",
@@ -1861,11 +1862,14 @@ static const struct safexcel_priv_data eip197c_mxl_data = {
  * MT7988: without the forced clocks the engine never completes a request,
  * and with 16 beat bursts scattered and misaligned data comes back wrong.
  * MediaTek's driver kit sets up the engine as an AXI3 master with 8 beats.
+ * The options register claims SHA-384/512, but the engine returns a digest
+ * of zeros for them, with no error.
  */
 static const struct safexcel_priv_data eip197b_mt7988_data = {
 	.version = EIP197B_MRVL,
 	.force_clocks = true,
 	.burst = EIP197_MST_CTRL_BUS_BURST(3) | EIP197_MST_CTRL_RX_BURST(3),
+	.algo_unsupported = SAFEXCEL_ALG_SHA2_512,
 };
 
 static const struct of_device_id safexcel_of_match_table[] = {

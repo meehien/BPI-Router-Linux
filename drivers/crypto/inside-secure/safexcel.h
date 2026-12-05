@@ -747,6 +747,8 @@ struct safexcel_priv_data {
 	bool force_clocks;
 	/* HIA_MST_CTRL burst sizes, 0 keeps the reset value */
 	u8 burst;
+	/* algorithms the EIP96 options register claims but the engine does not compute */
+	u32 algo_unsupported;
 };
 
 /* Priority we use for advertising our algorithms */
