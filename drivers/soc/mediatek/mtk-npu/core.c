@@ -11,6 +11,7 @@
 #include <linux/bits.h>
 #include <linux/clk.h>
 #include <linux/debugfs.h>
+#include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/ktime.h>
@@ -140,6 +141,20 @@ static unsigned int aqm_ports;
 module_param(aqm_ports, uint, 0444);
 MODULE_PARM_DESC(aqm_ports, "PSE ports whose flows go through the AQM, a mask (0: every port mtk_eth_soc allows)");
 
+/*
+ * aqm_dram: the AQM keeps its frames in two 4 MiB DRAM chunks, 4064 buffers
+ * instead of the 682 that fit in the 1 MiB packet SRAM. The chunks are coherent
+ * DMA memory below 4 GiB that the kernel never touches. The program takes them
+ * with command 0x1c before every start and confines every TDMA and HPDMA
+ * address to them.
+ */
+static bool aqm_dram = true;
+module_param(aqm_dram, bool, 0444);
+MODULE_PARM_DESC(aqm_dram, "AQM frames in 8 MiB of DRAM instead of the packet SRAM (default on)");
+
+#define AQM_CHUNKS			2
+#define AQM_CHUNK_SIZE			SZ_4M
+
 /* the AQM heartbeat (milliseconds while it runs): word 126 of the management DTCM */
 #define AQM_HEARTBEAT			(TOP_CORE_M_DTCM + 126 * 4)
 #define AQM_CMD_TIMEOUT_MS		2000
@@ -235,6 +250,7 @@ struct mtk_npu {
 	unsigned int aqm_stall;
 	unsigned long aqm_fail_at[AQM_MAX_FAILS];
 	unsigned int aqm_fails;
+	dma_addr_t aqm_chunk[AQM_CHUNKS];	/* 0: frames in the packet SRAM */
 };
 
 static inline u32 npu_read(u32 reg)
@@ -961,6 +977,20 @@ static int npu_aqm_start(struct mtk_npu *n)
 	u32 reply;
 	int i, ret;
 
+	/* the DRAM chunks first, as the program runs from the SRAM unless it has both */
+	for (i = 0; i < AQM_CHUNKS && n->aqm_chunk[i]; i++) {
+		ret = npu_mgmt_cmd(n, 0x1c, (u32)n->aqm_chunk[i] | i, &reply);
+		if (!ret && reply == 0xffff) {
+			/* an older program does not know the command */
+			dev_info_once(n->dev, "AQM program takes no DRAM chunks, frames in the packet SRAM\n");
+			break;
+		}
+		if (ret || reply) {
+			dev_err(n->dev, "AQM DRAM chunk %d: %s 0x%x\n", i,
+				ret ? "error" : "answer", ret ? ret : reply);
+			return ret ? ret : -EIO;
+		}
+	}
 	for (i = 0; i < ARRAY_SIZE(cfg); i++) {
 		if (!cfg[i].always && !cfg[i].arg)
 			continue;
@@ -1088,6 +1118,34 @@ static void npu_teardown(struct mtk_npu *n)
 	npu_power_off(n);
 }
 
+/*
+ * The AQM's DRAM chunks, kept for the lifetime of the device: devres frees
+ * them after remove() has stopped the cores and the TDMA. They lie below
+ * 4 GiB as HPDMA takes 32-bit addresses. Without them the program keeps its
+ * frames in the packet SRAM.
+ */
+static void npu_aqm_alloc_chunks(struct mtk_npu *n)
+{
+	void *va;
+	int i;
+
+	if (dma_set_mask_and_coherent(n->dev, DMA_BIT_MASK(32)))
+		goto fail;
+	for (i = 0; i < AQM_CHUNKS; i++) {
+		va = dmam_alloc_coherent(n->dev, AQM_CHUNK_SIZE, &n->aqm_chunk[i],
+					 GFP_KERNEL);
+		if (!va)
+			goto fail;
+	}
+	dev_info(n->dev, "AQM frames in DRAM: %pad, %pad\n", &n->aqm_chunk[0],
+		 &n->aqm_chunk[1]);
+	return;
+fail:
+	dev_warn(n->dev, "AQM: no DRAM chunks, frames in the packet SRAM\n");
+	for (i = 0; i < AQM_CHUNKS; i++)
+		n->aqm_chunk[i] = 0;
+}
+
 static int mtk_npu_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1185,6 +1243,8 @@ static int mtk_npu_probe(struct platform_device *pdev)
 			ret = -EINVAL;
 			goto err_teardown;
 		}
+		if (aqm_dram)
+			npu_aqm_alloc_chunks(n);
 		/* armed now, active once the program reports LIVE */
 		ret = mtk_ppe_tops_steer_any(aqm_ports, true);
 		if (ret < 0)
