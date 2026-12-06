@@ -18,6 +18,7 @@
 #include <dt-bindings/reset/mt8188-resets.h>
 #include <dt-bindings/reset/mt8192-resets.h>
 #include <dt-bindings/reset/mt8195-resets.h>
+#include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/init.h>
@@ -53,8 +54,24 @@
 #define WDT_MODE_CNT_SEL	(1 << 8)
 #define WDT_MODE_KEY		0x22000000
 
+#define WDT_STA			0x0c
+#define WDT_STA_HW_WDT		BIT(31)
+#define WDT_STA_SW_WDT		BIT(30)
+#define WDT_STA_PGU		BIT(21)
+#define WDT_STA_PGD		BIT(20)
+#define WDT_STA_THERMAL_CTL	BIT(16)
+#define WDT_STA_SPM_THERMAL	BIT(0)
+
 #define WDT_SWRST		0x14
 #define WDT_SWRST_KEY		0x1209
+
+/* Non-reset register: BL2 keeps a copy of WDT_STA here, tagged in bits
+ * 15:8 (unused in WDT_STA), before it disables a running watchdog, as
+ * that write to WDT_MODE clears WDT_STA
+ */
+#define WDT_NONRST2		0x24
+#define WDT_NONRST2_STA_TAG	GENMASK(15, 8)
+#define WDT_NONRST2_STA_MAGIC	0xb2
 
 #define WDT_SWSYSRST		0x18U
 #define WDT_SWSYS_RST_KEY	0x88000000
@@ -82,6 +99,7 @@ struct mtk_wdt_dev {
 struct mtk_wdt_data {
 	int toprgu_sw_rst_num;
 	bool has_swsysrst_en;
+	bool has_reset_status;	/* WDT_STA has thermal and power good bits */
 };
 
 static const struct mtk_wdt_data mt2712_data = {
@@ -103,6 +121,7 @@ static const struct mtk_wdt_data mt7986_data = {
 static const struct mtk_wdt_data mt7988_data = {
 	.toprgu_sw_rst_num = MT7988_TOPRGU_SW_RST_NUM,
 	.has_swsysrst_en = true,
+	.has_reset_status = true,
 };
 
 static const struct mtk_wdt_data mt8183_data = {
@@ -374,7 +393,9 @@ static const struct watchdog_info mtk_wdt_info = {
 	.identity	= DRV_NAME,
 	.options	= WDIOF_SETTIMEOUT |
 			  WDIOF_KEEPALIVEPING |
-			  WDIOF_MAGICCLOSE,
+			  WDIOF_MAGICCLOSE |
+			  WDIOF_CARDRESET | WDIOF_OVERHEAT |
+			  WDIOF_POWERUNDER,
 };
 
 static const struct watchdog_info mtk_wdt_pt_info = {
@@ -382,7 +403,9 @@ static const struct watchdog_info mtk_wdt_pt_info = {
 	.options	= WDIOF_SETTIMEOUT |
 			  WDIOF_PRETIMEOUT |
 			  WDIOF_KEEPALIVEPING |
-			  WDIOF_MAGICCLOSE,
+			  WDIOF_MAGICCLOSE |
+			  WDIOF_CARDRESET | WDIOF_OVERHEAT |
+			  WDIOF_POWERUNDER,
 };
 
 static const struct watchdog_ops mtk_wdt_ops = {
@@ -394,6 +417,44 @@ static const struct watchdog_ops mtk_wdt_ops = {
 	.set_pretimeout	= mtk_wdt_set_pretimeout,
 	.restart	= mtk_wdt_restart,
 };
+
+/*
+ * WDT_STA keeps the cause of the last reset until WDT_MODE is written. The
+ * boot loader disables a watchdog that is still running, which is the case
+ * after a hardware watchdog reset, and so clears WDT_STA before Linux runs;
+ * a BL2 that saves it first leaves a tagged copy in WDT_NONRST2, which is
+ * used and cleared here. A software watchdog reset is also how the restart
+ * handler reboots, so only the hardware watchdog, thermal and power good
+ * causes are reported in bootstatus; every cause is logged.
+ */
+static void mtk_wdt_boot_status(struct device *dev, struct mtk_wdt_dev *mtk_wdt,
+				const struct mtk_wdt_data *wdt_data)
+{
+	u32 saved = readl(mtk_wdt->wdt_base + WDT_NONRST2);
+	u32 sta = readl(mtk_wdt->wdt_base + WDT_STA);
+	unsigned int status = 0;
+
+	if (FIELD_GET(WDT_NONRST2_STA_TAG, saved) == WDT_NONRST2_STA_MAGIC) {
+		sta = saved & ~WDT_NONRST2_STA_TAG;
+		writel(0, mtk_wdt->wdt_base + WDT_NONRST2);
+	}
+
+	if (sta & WDT_STA_HW_WDT)
+		status |= WDIOF_CARDRESET;
+	if (wdt_data && wdt_data->has_reset_status) {
+		if (sta & (WDT_STA_THERMAL_CTL | WDT_STA_SPM_THERMAL))
+			status |= WDIOF_OVERHEAT;
+		if (sta & (WDT_STA_PGU | WDT_STA_PGD))
+			status |= WDIOF_POWERUNDER;
+	}
+	mtk_wdt->wdt_dev.bootstatus = status;
+
+	dev_info(dev, "last reset: WDT_STA 0x%08x%s%s%s%s\n", sta,
+		 sta & WDT_STA_HW_WDT ? ", hardware watchdog" : "",
+		 sta & WDT_STA_SW_WDT ? ", software reset" : "",
+		 status & WDIOF_OVERHEAT ? ", thermal" : "",
+		 status & WDIOF_POWERUNDER ? ", power good" : "");
+}
 
 static int mtk_wdt_probe(struct platform_device *pdev)
 {
@@ -439,6 +500,8 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	watchdog_set_restart_priority(&mtk_wdt->wdt_dev, 128);
 
 	watchdog_set_drvdata(&mtk_wdt->wdt_dev, mtk_wdt);
+
+	mtk_wdt_boot_status(dev, mtk_wdt, of_device_get_match_data(dev));
 
 	mtk_wdt_init(&mtk_wdt->wdt_dev);
 
