@@ -893,6 +893,9 @@ static int mtk_spi_append_caldata(struct spi_controller *ctlr)
 	struct spi_cal_target *cal_target = kmalloc(sizeof(*cal_target), GFP_KERNEL);
 	struct mtk_spi *mdata = spi_controller_get_devdata(ctlr);
 
+	if (!cal_target)
+		return -ENOMEM;
+
 	cal_target->cal_item = &mdata->get_tick_dly;
 	cal_target->cal_min = 0;
 	cal_target->cal_max = 7;

@@ -2612,17 +2612,22 @@ void spi_flush_queue(struct spi_controller *ctlr)
 /*-------------------------------------------------------------------------*/
 
 #if defined(CONFIG_OF)
-static inline void alloc_cal_data(struct list_head **cal_target,
+static inline int alloc_cal_data(struct list_head **cal_target,
 	struct spi_cal_rule **cal_rule, bool enable)
 {
 	if(enable) {
 		*cal_target = kmalloc(sizeof(struct list_head), GFP_KERNEL);
-		INIT_LIST_HEAD(*cal_target);
-		*cal_rule = kmalloc(sizeof(struct spi_cal_rule), GFP_KERNEL);
-	} else {
-		kfree(*cal_target);
-		kfree(*cal_rule);
+		*cal_rule = kzalloc(sizeof(struct spi_cal_rule), GFP_KERNEL);
+		if (*cal_target && *cal_rule) {
+			INIT_LIST_HEAD(*cal_target);
+			return 0;
+		}
 	}
+	kfree(*cal_target);
+	kfree(*cal_rule);
+	*cal_target = NULL;
+	*cal_rule = NULL;
+	return enable ? -ENOMEM : 0;
 }
 
 static int of_spi_parse_cal_dt(struct spi_controller *ctlr, struct spi_device *spi,
@@ -2633,9 +2638,7 @@ static int of_spi_parse_cal_dt(struct spi_controller *ctlr, struct spi_device *s
 	const char *cal_mode;
 
 	rc = of_property_read_bool(nc, "spi-cal-enable");
-	if (rc)
-		alloc_cal_data(&ctlr->cal_target, &ctlr->cal_rule, true);
-	else
+	if (!rc || alloc_cal_data(&ctlr->cal_target, &ctlr->cal_rule, true))
 		return 0;
 
 	rc = of_property_read_string(nc, "spi-cal-mode", &cal_mode);
@@ -2658,10 +2661,14 @@ static int of_spi_parse_cal_dt(struct spi_controller *ctlr, struct spi_device *s
 		ctlr->cal_rule->datalen = value;
 
 		ctlr->cal_rule->match_data = kzalloc(value * sizeof(u8), GFP_KERNEL);
+		if (!ctlr->cal_rule->match_data)
+			goto err;
 		rc = of_property_read_u8_array(nc, "spi-cal-data",
 				ctlr->cal_rule->match_data, value);
-		if(rc)
+		if(rc) {
 			kfree(ctlr->cal_rule->match_data);
+			ctlr->cal_rule->match_data = NULL;
+		}
 	}
 
 	rc = of_property_read_u32(nc, "spi-cal-addrlen", &value);
@@ -2669,10 +2676,16 @@ static int of_spi_parse_cal_dt(struct spi_controller *ctlr, struct spi_device *s
 		ctlr->cal_rule->addrlen = value;
 
 		ctlr->cal_rule->addr = kzalloc(value * sizeof(u32), GFP_KERNEL);
+		if (!ctlr->cal_rule->addr) {
+			kfree(ctlr->cal_rule->match_data);
+			goto err;
+		}
 		rc = of_property_read_u32_array(nc, "spi-cal-addr",
 				ctlr->cal_rule->addr, value);
-		if(rc)
+		if(rc) {
 			kfree(ctlr->cal_rule->addr);
+			ctlr->cal_rule->addr = NULL;
+		}
 	}
 	return 0;
 
