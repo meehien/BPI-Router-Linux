@@ -470,6 +470,26 @@ static struct sk_buff *__udp_gso_segment_list(struct sk_buff *skb,
 	if (IS_ERR(skb))
 		return skb;
 
+	/* An owned list (an encapsulation sending its socket's packets as
+	 * one, e.g. WireGuard) carries the charge of all its packets on the
+	 * head, as skb_segment_list wants the others unowned. Give each
+	 * segment its share and the owner back, as the other GSO splits do,
+	 * so that it stays charged to the socket until it is sent.
+	 */
+	if (skb->destructor == sock_wfree || skb->destructor == tcp_wfree) {
+		struct sk_buff *seg;
+
+		for (seg = skb->next; seg; seg = seg->next) {
+			if (unlikely(skb->truesize <= seg->truesize)) {
+				DEBUG_NET_WARN_ON_ONCE(1);
+				break;
+			}
+			skb->truesize -= seg->truesize;
+			seg->sk = skb->sk;
+			seg->destructor = skb->destructor;
+		}
+	}
+
 	udp_set_len_short(udp_hdr(skb), sizeof(struct udphdr) + mss);
 
 	if (is_ipv6)
