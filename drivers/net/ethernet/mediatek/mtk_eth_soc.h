@@ -232,6 +232,11 @@
 #define MTK_LRO_L4_CTRL_PSH_EN		BIT(23)
 #define MTK_ADMA_MODE		BIT(15)
 #define MTK_LRO_MIN_RXD_SDL	(MTK_HW_LRO_SDL_REMAIN_ROOM << 16)
+/* LRO2_CTRL_DW3 31:16: must be >= the MAC receive limit (MT7988A manual) */
+#define MTK_LRO_MIN_RXD_SDL_MASK	GENMASK(31, 16)
+/* RINGn_CTRL_DW2 OP_MODE 7:6 and the two valid bits (NETSYS v3) */
+#define MTK_RING_OP_MODE_MASK		GENMASK(7, 6)
+#define MTK_RING_FORCED_PORT_MODE	(0x2 << 6)
 
 #define MTK_CTRL_DW0_SDL_OFFSET	(3)
 
