@@ -359,6 +359,10 @@
 
 /* QDMA Global Configuration Register */
 #define MTK_RX_2B_OFFSET	BIT(31)
+
+/* ADMA_GLO_CFG (NETSYS v3), bits that differ from QDMA_GLO_CFG */
+#define MTK_ADMA_PKT_WCOMP	BIT(27)
+#define MTK_ADMA_DEC_WCOMP	BIT(28)
 #define MTK_RX_BT_32DWORDS	(3 << 11)
 #define MTK_NDP_CO_PRO		BIT(10)
 #define MTK_TX_WB_DDONE		BIT(6)
