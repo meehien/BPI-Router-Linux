@@ -303,10 +303,7 @@ static ssize_t qdma_queue_write(struct file *file, const char __user *buf,
 	    resv < 0 || resv > FIELD_MAX(MTK_QTX_CFG_SW_RESV))
 		return -EINVAL;
 
-	/* mtk_set_queue_speed() never caps a queue with weight 0 */
-	if (max_enable && !weight)
-		return -EINVAL;
-
+	/* A weight field of 0 is the largest WFQ weight, 16 */
 	if (mtk_is_netsys_v2_or_greater(eth)) {
 		if (max_rate > 10000000 || max_rate < 0 ||
 		    min_rate > 10000000 || min_rate < 0)
@@ -328,8 +325,8 @@ static ssize_t qdma_queue_write(struct file *file, const char __user *buf,
 	}
 
 	/* Only the fields this file sets are replaced: the driver also keeps
-	 * the leaky bucket size (and on v1 its enable) in this register, and
-	 * a rate limited queue with no bucket stops and hangs the QDMA.
+	 * the bucket depth (and on v1 the leaky bucket enable) in this
+	 * register.
 	 */
 	mtk_w32(eth, (id / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
 	qtx_sch = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
