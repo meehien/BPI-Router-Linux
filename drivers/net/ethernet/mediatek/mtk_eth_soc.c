@@ -5522,6 +5522,18 @@ static void mtk_hw_warm_reset(struct mtk_eth *eth)
 			val, rst_mask);
 }
 
+/* Page count of one PSE output queue in a PSE_OQ_STA register: two
+ * ports per register, 9-bit counts before NETSYS v3 and 12-bit counts
+ * (bits 11:0 and 27:16) on it.
+ */
+static u32 mtk_pse_oq_mask(struct mtk_eth *eth, int half)
+{
+	u32 mask = mtk_is_netsys_v3_or_greater(eth) ? GENMASK(11, 0) :
+						      GENMASK(8, 0);
+
+	return half ? mask << 16 : mask;
+}
+
 static bool mtk_hw_check_dma_hang(struct mtk_eth *eth)
 {
 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
@@ -5545,9 +5557,9 @@ static bool mtk_hw_check_dma_hang(struct mtk_eth *eth)
 	val = mtk_r32(eth, reg_map->wdma_base[0] + 0x230);
 	cdm_full = !FIELD_GET(MTK_CDM_TXFIFO_RDY, val);
 
-	oq_free  = (!(mtk_r32(eth, reg_map->pse_oq_sta) & GENMASK(24, 16)) &&
-		    !(mtk_r32(eth, reg_map->pse_oq_sta + 0x4) & GENMASK(8, 0)) &&
-		    !(mtk_r32(eth, reg_map->pse_oq_sta + 0x10) & GENMASK(24, 16)));
+	oq_free  = (!(mtk_r32(eth, reg_map->pse_oq_sta) & mtk_pse_oq_mask(eth, 1)) &&
+		    !(mtk_r32(eth, reg_map->pse_oq_sta + 0x4) & mtk_pse_oq_mask(eth, 0)) &&
+		    !(mtk_r32(eth, reg_map->pse_oq_sta + 0x10) & mtk_pse_oq_mask(eth, 1)));
 
 	if (wdidx == eth->reset.wdidx && wtx_busy && cdm_full && oq_free) {
 		if (++eth->reset.wdma_hang_count > 2) {
@@ -5586,7 +5598,7 @@ static bool mtk_hw_check_dma_hang(struct mtk_eth *eth)
 	}
 
 	/* ADMA sanity checks */
-	oq_hang = !!(mtk_r32(eth, reg_map->pse_oq_sta) & GENMASK(8, 0));
+	oq_hang = !!(mtk_r32(eth, reg_map->pse_oq_sta) & mtk_pse_oq_mask(eth, 0));
 	cdm1_busy = !!(mtk_r32(eth, MTK_FE_CDM1_FSM) & GENMASK(31, 16));
 	adma_busy = !(mtk_r32(eth, reg_map->pdma.adma_rx_dbg0) & GENMASK(4, 0)) &&
 		    !(mtk_r32(eth, reg_map->pdma.adma_rx_dbg0) & BIT(6));
