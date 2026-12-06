@@ -357,8 +357,16 @@
 #define MTK_QTX_PER_PAGE	(16)
 
 /* QDMA TX Queue MIB Interface Register */
-#define MTK_MIB_ON_QTX_CFG	BIT(31)
-#define MTK_VQTX_MIB_EN		BIT(28)
+/* QTX_MIB_IF: QTX_MIB_QID selects the physical queue whose counters
+ * QTX_MIB_PCNT, _DPCNT and _BCNTL/H (+0x14..+0x20) show; MIB_RC_DIS keeps
+ * them from clearing on the read
+ */
+#define MTK_QTX_MIB_RC_DIS	BIT(29)
+#define MTK_QTX_MIB_QID		GENMASK(22, 16)
+#define MTK_QTX_MIB_PCNT	0x14
+#define MTK_QTX_MIB_DPCNT	0x18
+#define MTK_QTX_MIB_BCNTL	0x1c
+#define MTK_QTX_MIB_BCNTH	0x20
 
 /* QDMA TX Scheduler Rate Control Register */
 #define MTK_QDMA_TX_SCH			GENMASK(15, 0)
