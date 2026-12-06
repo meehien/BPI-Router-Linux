@@ -239,22 +239,61 @@ void wg_packet_send_keepalive(struct wg_peer *peer)
 	wg_packet_send_staged_packets(peer);
 }
 
-static void wg_packet_create_data_done(struct wg_peer *peer, struct sk_buff *first)
+/* Encrypted packets that are ready are sent in runs (wg_socket_send_skb_to_peer):
+ * the worker adds packets of one inner flow until one is larger than the first,
+ * the run would carry more than WG_RUN_MAX_PAYLOAD or nothing is ready. It never
+ * waits for packets. A run is one flow because the outer packets keep the inner
+ * flow hash (fair queueing, RPS and RSS steer by it) and every segment of a run
+ * gets the hash of its first packet when the run is split.
+ */
+struct tx_run {
+	struct sk_buff *head, *tail;
+	unsigned int len, total;
+	bool data;
+};
+
+static void tx_run_send(struct wg_peer *peer, struct tx_run *run)
+{
+	if (!run->head)
+		return;
+	if (likely(!wg_socket_send_skb_to_peer(peer, run->head,
+			PACKET_CB(run->head)->ds) && run->data))
+		wg_timers_data_sent(peer);
+	run->head = NULL;
+}
+
+static void tx_run_add(struct wg_peer *peer, struct tx_run *run, struct sk_buff *skb)
+{
+	if (run->head && (skb->hash != run->head->hash || skb->len > run->len ||
+			  skb_has_frag_list(skb) ||
+			  run->total + skb->len > WG_RUN_MAX_PAYLOAD))
+		tx_run_send(peer, run);
+	skb->next = NULL;
+	if (!run->head) {
+		run->head = skb;
+		run->len = skb->len;
+		run->total = 0;
+		run->data = false;
+	} else {
+		run->tail->next = skb;
+	}
+	run->tail = skb;
+	run->total += skb->len;
+	run->data |= skb->len != message_data_len(0);
+	/* A packet with its own frag_list cannot carry a run. */
+	if (unlikely(skb_has_frag_list(skb)))
+		tx_run_send(peer, run);
+}
+
+static void wg_packet_create_data_done(struct wg_peer *peer, struct sk_buff *first,
+				       struct tx_run *run)
 {
 	struct sk_buff *skb, *next;
-	bool is_keepalive, data_sent = false;
 
 	wg_timers_any_authenticated_packet_traversal(peer);
 	wg_timers_any_authenticated_packet_sent(peer);
-	skb_list_walk_safe(first, skb, next) {
-		is_keepalive = skb->len == message_data_len(0);
-		if (likely(!wg_socket_send_skb_to_peer(peer, skb,
-				PACKET_CB(skb)->ds) && !is_keepalive))
-			data_sent = true;
-	}
-
-	if (likely(data_sent))
-		wg_timers_data_sent(peer);
+	skb_list_walk_safe(first, skb, next)
+		tx_run_add(peer, run, skb);
 
 	keep_key_fresh(peer);
 }
@@ -264,8 +303,14 @@ void wg_packet_tx_worker(struct work_struct *work)
 	struct wg_peer *peer = container_of(work, struct wg_peer, transmit_packet_work);
 	struct noise_keypair *keypair;
 	enum packet_state state;
+	struct tx_run run = {};
 	struct sk_buff *first;
 
+	/* A run can outlive the references of the lists its packets came from:
+	 * the peer stays because peer_remove_after_dead flushes this workqueue
+	 * before it drops the device's reference, and sent packets do not need
+	 * their keypair. The run is sent before the worker returns.
+	 */
 	while ((first = wg_prev_queue_peek(&peer->tx_queue)) != NULL &&
 	       (state = atomic_read_acquire(&PACKET_CB(first)->state)) !=
 		       PACKET_STATE_UNCRYPTED) {
@@ -273,7 +318,7 @@ void wg_packet_tx_worker(struct work_struct *work)
 		keypair = PACKET_CB(first)->keypair;
 
 		if (likely(state == PACKET_STATE_CRYPTED))
-			wg_packet_create_data_done(peer, first);
+			wg_packet_create_data_done(peer, first, &run);
 		else
 			kfree_skb_list(first);
 
@@ -282,6 +327,7 @@ void wg_packet_tx_worker(struct work_struct *work)
 		if (need_resched())
 			cond_resched();
 	}
+	tx_run_send(peer, &run);
 }
 
 void wg_packet_encrypt_worker(struct work_struct *work)

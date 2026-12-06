@@ -10,6 +10,7 @@
 #include <linux/udp.h>
 #include <linux/if_vlan.h>
 #include <linux/if_ether.h>
+#include <net/ip.h>
 
 int wg_socket_init(struct wg_device *wg, u16 port);
 void wg_socket_reinit(struct wg_device *wg, struct sock *new4,
@@ -18,6 +19,11 @@ int wg_socket_send_buffer_to_peer(struct wg_peer *peer, void *data,
 				  size_t len, u8 ds);
 int wg_socket_send_skb_to_peer(struct wg_peer *peer, struct sk_buff *skb,
 			       u8 ds);
+
+/* A run sent with wg_socket_send_skb_to_peer: the packets chained on skb->next
+ * are no larger than skb and all of them together carry at most this much.
+ */
+#define WG_RUN_MAX_PAYLOAD (IP_MAX_MTU - sizeof(struct iphdr) - sizeof(struct udphdr))
 int wg_socket_send_buffer_as_reply_to_skb(struct wg_device *wg,
 					  struct sk_buff *in_skb,
 					  void *out_buffer, size_t len);
