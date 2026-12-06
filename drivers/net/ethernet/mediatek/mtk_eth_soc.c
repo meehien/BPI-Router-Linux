@@ -1615,7 +1615,10 @@ static int mtk_init_fq_dma(struct mtk_eth *eth)
 	mtk_w32(eth, eth->phy_scratch_ring, soc->reg_map->qdma.fq_head);
 	mtk_w32(eth, phy_ring_tail, soc->reg_map->qdma.fq_tail);
 	mtk_w32(eth, (cnt << 16) | cnt, soc->reg_map->qdma.fq_count);
-	mtk_w32(eth, MTK_QDMA_PAGE_SIZE << 16, soc->reg_map->qdma.fq_blen);
+	/* FQ_BUF_BLEN is bits 21:8 on NETSYS v3 */
+	mtk_w32(eth, MTK_QDMA_PAGE_SIZE <<
+		     (mtk_is_netsys_v3_or_greater(eth) ? 8 : 16),
+		soc->reg_map->qdma.fq_blen);
 
 	return 0;
 }
