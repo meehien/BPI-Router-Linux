@@ -4995,8 +4995,15 @@ static int mtk_start_dma(struct mtk_eth *eth)
 		mtk_w32(eth, val, reg_map->qdma.glo_cfg);
 
 		val = mtk_r32(eth, reg_map->pdma.glo_cfg);
-		val |= MTK_RX_DMA_EN | rx_2b_offset |
-		       MTK_RX_BT_32DWORDS | MTK_MULTI_EN;
+		val |= MTK_RX_DMA_EN | rx_2b_offset;
+		if (mtk_is_netsys_v3_or_greater(eth))
+			/* ADMA: the burst size, the AXI outstanding and the
+			 * DDONE check are on from reset; let the descriptor
+			 * update wait until the packet write has completed.
+			 */
+			val |= MTK_ADMA_PKT_WCOMP | MTK_ADMA_DEC_WCOMP;
+		else
+			val |= MTK_RX_BT_32DWORDS | MTK_MULTI_EN;
 		mtk_w32(eth, val, reg_map->pdma.glo_cfg);
 	} else {
 		mtk_w32(eth, MTK_TX_WB_DDONE | MTK_TX_DMA_EN | MTK_RX_DMA_EN |
