@@ -2831,6 +2831,32 @@ mtk_poll_tx_done(struct mtk_eth *eth, struct mtk_poll_state *state, u8 mac,
 	state->bytes = bytes;
 }
 
+/* The link (txd2) and status (txd3) words of a released QDMA descriptor.
+ *
+ * The released descriptors are walked as a chain: the QDMA relinks them as it
+ * releases them, so the next one is only known from txd2.  The ring is not
+ * cacheable on non-coherent SoCs, and each read is a full round trip that
+ * the next cannot overlap.  The two words sit next to each other, so a 64-bit
+ * kernel reads both with one access.
+ */
+static void mtk_qdma_tx_link(struct mtk_tx_dma *desc, u32 *link, u32 *status)
+{
+#ifdef CONFIG_64BIT
+	u64 v = get_unaligned((u64 *)&desc->txd2);
+
+#ifdef __LITTLE_ENDIAN
+	*link = lower_32_bits(v);
+	*status = upper_32_bits(v);
+#else
+	*link = upper_32_bits(v);
+	*status = lower_32_bits(v);
+#endif
+#else
+	*link = READ_ONCE(desc->txd2);
+	*status = READ_ONCE(desc->txd3);
+#endif
+}
+
 static int mtk_poll_tx_qdma(struct mtk_eth *eth, int budget,
 			    struct mtk_poll_state *state)
 {
@@ -2839,7 +2865,7 @@ static int mtk_poll_tx_qdma(struct mtk_eth *eth, int budget,
 	struct mtk_tx_buf *tx_buf;
 	struct xdp_frame_bulk bq;
 	struct mtk_tx_dma *desc;
-	u32 cpu, dma;
+	u32 cpu, dma, next, status;
 
 	cpu = READ_ONCE(ring->last_free_ptr);
 	dma = mtk_r32(eth, reg_map->qdma.drx_ptr);
@@ -2847,11 +2873,23 @@ static int mtk_poll_tx_qdma(struct mtk_eth *eth, int budget,
 	desc = mtk_qdma_phys_to_virt(ring, cpu);
 	xdp_frame_bulk_init(&bq);
 
-	while ((cpu != dma) && budget) {
-		u32 next_cpu = desc->txd2;
+	/* the link of the last descriptor freed so far, final as the
+	 * release pointer has passed it whenever the loop runs
+	 */
+	if (cpu != dma && budget)
+		next = desc->txd2;
 
-		desc = mtk_qdma_phys_to_virt(ring, desc->txd2);
-		if ((desc->txd3 & TX_DMA_OWNER_CPU) == 0)
+	while ((cpu != dma) && budget) {
+		u32 next_cpu = next;
+
+		desc = mtk_qdma_phys_to_virt(ring, next_cpu);
+		/* Read together with the status, this descriptor's link is
+		 * used only if the loop goes on, i.e. if the release pointer
+		 * read above had already passed this descriptor, which is
+		 * when the QDMA has written its final link.
+		 */
+		mtk_qdma_tx_link(desc, &next, &status);
+		if ((status & TX_DMA_OWNER_CPU) == 0)
 			break;
 
 		tx_buf = mtk_desc_to_tx_buf(ring, desc,
