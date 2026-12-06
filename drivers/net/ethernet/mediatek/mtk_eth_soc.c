@@ -4537,6 +4537,23 @@ static void mtk_rss_params_init(struct mtk_eth *eth)
 			ethtool_rxfh_indir_default(i, eth->soc->rss_num);
 }
 
+/* The hash key registers hold the key as one 320-bit number: DW9 has bits
+ * 319:288, i.e. the first four key bytes with byte 0 most significant, and
+ * DW0 the last four (the reset values are the standard Toeplitz key in this
+ * order).
+ */
+static void mtk_rss_write_key(struct mtk_eth *eth)
+{
+	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+	const u8 *key = (const u8 *)eth->rss_params.hash_key;
+	int n = MTK_RSS_HASH_KEYSIZE / sizeof(u32);
+	int i;
+
+	for (i = 0; i < n; i++)
+		mtk_w32(eth, get_unaligned_be32(key + 4 * i),
+			MTK_RSS_HASH_KEY_DW(reg_map, n - 1 - i));
+}
+
 static int mtk_rss_init(struct mtk_eth *eth)
 {
 	const struct mtk_soc_data *soc = eth->soc;
@@ -4570,8 +4587,7 @@ static int mtk_rss_init(struct mtk_eth *eth)
 	mtk_w32(eth, val, reg_map->pdma.rss_glo_cfg);
 
 	/* Hash Key */
-	for (i = 0; i < MTK_RSS_HASH_KEYSIZE / sizeof(u32); i++)
-		mtk_w32(eth, rss_params->hash_key[i], MTK_RSS_HASH_KEY_DW(reg_map, i));
+	mtk_rss_write_key(eth);
 
 	/* Select the size of indirection table */
 	for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE / 16; i++)
@@ -6695,9 +6711,7 @@ static int mtk_set_rxfh(struct net_device *dev, struct ethtool_rxfh_param *rxfh,
 	if (rxfh->key) {
 		memcpy(rss_params->hash_key, rxfh->key,
 		       sizeof(rss_params->hash_key));
-		for (i = 0; i < MTK_RSS_HASH_KEYSIZE / sizeof(u32); i++)
-			mtk_w32(eth, rss_params->hash_key[i],
-				MTK_RSS_HASH_KEY_DW(reg_map, i));
+		mtk_rss_write_key(eth);
 	}
 
 	if (rxfh->indir) {
