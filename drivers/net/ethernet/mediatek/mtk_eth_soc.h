@@ -1932,6 +1932,8 @@ int mtk_qos_set_queue(struct mtk_eth *eth, int q, int sched, u32 min_kbps,
 		      u32 max_kbps, u32 weight);
 int mtk_qos_clear_queue(struct mtk_eth *eth, int q);
 u32 mtk_qtx_read(struct mtk_eth *eth, int q, u32 reg);
+int mtk_cpu_queues(struct mtk_eth *eth);
+int mtk_dsa_port_queue(struct mtk_eth *eth, int mac_id, int port);
 void mtk_qtx_write(struct mtk_eth *eth, int q, u32 reg, u32 val);
 int mtk_fe_drop_count(struct mtk_eth *eth);
 const char *mtk_fe_drop_name(int i);

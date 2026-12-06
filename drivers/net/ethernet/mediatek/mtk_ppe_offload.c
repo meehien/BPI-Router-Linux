@@ -244,7 +244,7 @@ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
 			   int *wed_index)
 {
 	struct mtk_wdma_info info = {};
-	int pse_port, dsa_port, queue;
+	int pse_port, dsa_port, queue, mac_id;
 	bool tag_8021q;
 
 	if (mtk_flow_get_wdma_info(dev, dest_mac, &info) == 0) {
@@ -273,24 +273,28 @@ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
 
 	dsa_port = mtk_flow_get_dsa_port(&dev, &tag_8021q);
 
-	if (dev == eth->netdev[0])
+	if (dev == eth->netdev[0]) {
 		pse_port = PSE_GDM1_PORT;
-	else if (dev == eth->netdev[1])
+		mac_id = 0;
+	} else if (dev == eth->netdev[1]) {
 		pse_port = PSE_GDM2_PORT;
-	else if (dev == eth->netdev[2])
+		mac_id = 1;
+	} else if (dev == eth->netdev[2]) {
 		pse_port = PSE_GDM3_PORT;
-	else
+		mac_id = 2;
+	} else {
 		return -EOPNOTSUPP;
+	}
 
 	if (dsa_port >= 0) {
 		if (!tag_8021q)
 			mtk_foe_entry_set_dsa(eth, foe, dsa_port);
 		/* The same QDMA queue mtk_select_queue() gives the tagged
 		 * frames of this port, including its fallback to queue 0
-		 * for ports past the last queue (MxL862xx port 13).
+		 * for ports without a queue of their own.
 		 */
-		queue = 3 + dsa_port;
-		if (queue >= MTK_QDMA_NUM_QUEUES)
+		queue = mtk_dsa_port_queue(eth, mac_id, dsa_port);
+		if (queue < 0)
 			queue = 0;
 	} else {
 		queue = pse_port - 1;

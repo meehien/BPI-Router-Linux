@@ -932,6 +932,39 @@ void mtk_qtx_write(struct mtk_eth *eth, int q, u32 reg, u32 val)
 	spin_unlock_bh(&eth->qdma_page_lock);
 }
 
+/* The QDMA queues the CPU path can name: the netdev TX queue index is the
+ * hardware QID, and on NETSYS v3 the TX descriptor carries 6 bits of it.
+ */
+int mtk_cpu_queues(struct mtk_eth *eth)
+{
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA) &&
+	    mtk_is_netsys_v3_or_greater(eth) && eth->soc->reg_map->qdma.page)
+		return MTK_QDMA_CPU_QUEUES_V3;
+
+	return MTK_QDMA_NUM_QUEUES;
+}
+
+/* The QDMA queue a DSA user port of the switch behind GMAC mac_id sends
+ * through, from the CPU (mtk_select_queue()) and from the PPE. On NETSYS v3
+ * every conduit has its own page of 16 queues, 16 + 16 * mac_id + port, so
+ * ports of two switches never share one; the older SoCs keep 3 + port.
+ * -1 when the port has no queue of its own.
+ */
+int mtk_dsa_port_queue(struct mtk_eth *eth, int mac_id, int port)
+{
+	int q;
+
+	if (mtk_cpu_queues(eth) > MTK_QDMA_NUM_QUEUES) {
+		if (port >= MTK_QTX_PER_PAGE)
+			return -1;
+		q = MTK_QDMA_NUM_QUEUES + mac_id * MTK_QTX_PER_PAGE + port;
+	} else {
+		q = MTK_QDMA_DSA_QUEUE_BASE + port;
+	}
+
+	return q < mtk_cpu_queues(eth) ? q : -1;
+}
+
 static void mtk_set_queue_speed(struct mtk_eth *eth, unsigned int idx,
 				int speed)
 {
@@ -3259,8 +3292,8 @@ u32 mtk_qos_port_queues(struct mtk_eth *eth)
 			continue;
 
 		dsa_switch_for_each_user_port(dp, eth->netdev[i]->dsa_ptr->ds) {
-			q = dp->index + MTK_QDMA_DSA_QUEUE_BASE;
-			if (q < MTK_QDMA_NUM_QUEUES)
+			q = mtk_dsa_port_queue(eth, i, dp->index);
+			if (q >= 0 && q < MTK_QDMA_NUM_QUEUES)
 				m |= BIT(q);
 		}
 	}
@@ -4918,7 +4951,7 @@ static void mtk_dma_free(struct mtk_eth *eth)
 	int i, j, txqs = 1;
 
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
-		txqs = MTK_QDMA_NUM_QUEUES;
+		txqs = mtk_cpu_queues(eth);
 
 	for (i = 0; i < MTK_MAX_DEVS; i++) {
 		if (!eth->netdev[i])
@@ -5199,6 +5232,7 @@ static int mtk_device_event(struct notifier_block *n, unsigned long event, void 
 	struct net_device *ldev;
 	struct list_head *iter;
 	struct dsa_port *dp;
+	int q;
 
 	if (event != NETDEV_CHANGE)
 		return NOTIFY_DONE;
@@ -5222,20 +5256,15 @@ found:
 
 	dp = dsa_port_from_netdev(dev);
 
-	/* DSA user port N is programmed into QDMA queue
-	 * N + MTK_QDMA_DSA_QUEUE_BASE below, so the highest port this can
-	 * describe is MTK_QDMA_NUM_QUEUES - MTK_QDMA_DSA_QUEUE_BASE - 1.
-	 * Bounding dp->index on its own lets ports above that write past the
-	 * end of the queue scheduler array.
-	 */
-	if (dp->index + MTK_QDMA_DSA_QUEUE_BASE >= MTK_QDMA_NUM_QUEUES)
+	/* the port's own queue; none for ports past the last one */
+	q = mtk_dsa_port_queue(eth, mac->id, dp->index);
+	if (q < 0)
 		return NOTIFY_DONE;
 
 	if (mac->speed > 0 && mac->speed <= s.base.speed)
 		s.base.speed = 0;
 
-	mtk_set_queue_speed(eth, dp->index + MTK_QDMA_DSA_QUEUE_BASE,
-			    s.base.speed);
+	mtk_set_queue_speed(eth, q, s.base.speed);
 
 	return NOTIFY_DONE;
 }
@@ -6885,7 +6914,10 @@ static u16 mtk_select_queue(struct net_device *dev, struct sk_buff *skb,
 	int q;
 
 	if (netdev_uses_dsa(dev)) {
-		queue = skb_get_queue_mapping(skb) + 3;
+		/* the tagger put the switch port into the queue mapping */
+		q = mtk_dsa_port_queue(mac->hw, mac->id,
+				       skb_get_queue_mapping(skb));
+		queue = q >= 0 ? q : 0;
 	} else {
 		queue = mac->id;
 		q = mtk_qos_lookup(mac->hw, mac->id, skb->priority);
@@ -7019,7 +7051,7 @@ static int mtk_add_mac(struct mtk_eth *eth, struct device_node *np)
 	}
 
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
-		txqs = MTK_QDMA_NUM_QUEUES;
+		txqs = mtk_cpu_queues(eth);
 
 	eth->netdev[id] = alloc_etherdev_mqs(sizeof(*mac), txqs, 1);
 	if (!eth->netdev[id]) {
