@@ -16,6 +16,7 @@
 #include "clk-pll.h"
 #include <dt-bindings/clock/mediatek,mt7988-clk.h>
 
+#define MT7988_PLL_FMIN (1500UL * MHZ)
 #define MT7988_PLL_FMAX (2500UL * MHZ)
 #define MT7988_PCW_CHG_BIT 2
 
@@ -30,6 +31,7 @@
 		.en_mask = _en_mask,								\
 		.flags = _flags,								\
 		.rst_bar_mask = BIT(_rst_bar_mask),						\
+		.fmin = MT7988_PLL_FMIN,							\
 		.fmax = MT7988_PLL_FMAX,							\
 		.pcwbits = _pcwbits,								\
 		.pd_reg = _pd_reg,								\
