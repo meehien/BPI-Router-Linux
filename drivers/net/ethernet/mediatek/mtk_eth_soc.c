@@ -887,11 +887,56 @@ static void mtk_set_max_mtu(struct mtk_mac *mac)
 		eth->netdev[mac->id]->max_mtu = MTK_MAX_RX_LENGTH_2K - MTK_RX_ETH_HLEN;
 }
 
+/* The per-queue QDMA registers (QTX_CFG, QTX_SCH and the others the
+ * manual lists under QDMA_PAGE) come in banks of MTK_QTX_PER_PAGE queues,
+ * selected by QDMA_PAGE. Every access goes through these two helpers: they
+ * hold qdma_page_lock across the page write and the access and leave page
+ * 0 selected, which the rest of the driver assumes (RST_SCH and RST_DRX
+ * are only valid on page 0).
+ */
+static u32 mtk_qtx_reg(struct mtk_eth *eth, int q, u32 reg)
+{
+	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+
+	if (q >= MTK_QTX_PER_PAGE && reg_map->qdma.page)
+		mtk_w32(eth, q / MTK_QTX_PER_PAGE, reg_map->qdma.page);
+
+	return reg + (q % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET;
+}
+
+static void mtk_qtx_page0(struct mtk_eth *eth, int q)
+{
+	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+
+	if (q >= MTK_QTX_PER_PAGE && reg_map->qdma.page)
+		mtk_w32(eth, 0, reg_map->qdma.page);
+}
+
+u32 mtk_qtx_read(struct mtk_eth *eth, int q, u32 reg)
+{
+	u32 val;
+
+	spin_lock_bh(&eth->qdma_page_lock);
+	val = mtk_r32(eth, mtk_qtx_reg(eth, q, reg));
+	mtk_qtx_page0(eth, q);
+	spin_unlock_bh(&eth->qdma_page_lock);
+
+	return val;
+}
+
+void mtk_qtx_write(struct mtk_eth *eth, int q, u32 reg, u32 val)
+{
+	spin_lock_bh(&eth->qdma_page_lock);
+	mtk_w32(eth, val, mtk_qtx_reg(eth, q, reg));
+	mtk_qtx_page0(eth, q);
+	spin_unlock_bh(&eth->qdma_page_lock);
+}
+
 static void mtk_set_queue_speed(struct mtk_eth *eth, unsigned int idx,
 				int speed)
 {
 	const struct mtk_soc_data *soc = eth->soc;
-	u32 ofs, val;
+	u32 val;
 
 	if (!MTK_HAS_CAPS(soc->caps, MTK_QDMA))
 		return;
@@ -994,8 +1039,7 @@ static void mtk_set_queue_speed(struct mtk_eth *eth, unsigned int idx,
 		}
 	}
 
-	ofs = MTK_QTX_OFFSET * idx;
-	mtk_w32(eth, val, soc->reg_map->qdma.qtx_sch + ofs);
+	mtk_qtx_write(eth, idx, soc->reg_map->qdma.qtx_sch, val);
 }
 
 static void mtk_gdm_mac_link_up(struct mtk_mac *mac,
@@ -3258,20 +3302,12 @@ static u32 mtk_qos_rate(u32 kbps, u32 *exp)
 
 u32 mtk_qos_read_queue(struct mtk_eth *eth, int q)
 {
-	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
-
-	mtk_w32(eth, q / MTK_QTX_PER_PAGE, reg_map->qdma.page);
-	return mtk_r32(eth, reg_map->qdma.qtx_sch +
-			    (q % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+	return mtk_qtx_read(eth, q, eth->soc->reg_map->qdma.qtx_sch);
 }
 
 static void mtk_qos_write_queue(struct mtk_eth *eth, int q, u32 val)
 {
-	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
-
-	mtk_w32(eth, q / MTK_QTX_PER_PAGE, reg_map->qdma.page);
-	mtk_w32(eth, val, reg_map->qdma.qtx_sch +
-			  (q % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+	mtk_qtx_write(eth, q, eth->soc->reg_map->qdma.qtx_sch, val);
 }
 
 u32 mtk_qos_read_sch(struct mtk_eth *eth, int sched)
@@ -3843,7 +3879,6 @@ static void mtk_qos_restore(struct mtk_eth *eth)
 		if (eth->qos.scheds & BIT(i))
 			mtk_qos_write_sch(eth, i, eth->qos.sch[i]);
 
-	mtk_w32(eth, 0, eth->soc->reg_map->qdma.page);
 }
 
 static int mtk_tx_alloc(struct mtk_eth *eth)
@@ -7340,6 +7375,7 @@ static int mtk_probe(struct platform_device *pdev)
 	atomic_set(&eth->reset.force, 0);
 	INIT_DELAYED_WORK(&eth->reset.monitor_work, mtk_hw_reset_monitor_work);
 	INIT_DELAYED_WORK(&eth->stats_work, mtk_stats_work);
+	spin_lock_init(&eth->qdma_page_lock);
 	spin_lock_init(&eth->fe_drop_lock);
 
 	eth->tx_dim.mode = DIM_CQ_PERIOD_MODE_START_FROM_EQE;
