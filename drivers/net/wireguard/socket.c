@@ -521,6 +521,11 @@ static void set_sock_opts(struct socket *sock)
 	sock->sk->sk_allocation = GFP_ATOMIC;
 	sock->sk->sk_sndbuf = INT_MAX;
 	sk_set_memalloc(sock->sk);
+	/* GRO merges a peer's datagrams, so the input path and the socket lookup
+	 * run once per merged packet. The socket does not accept UDP_L4 GSO
+	 * packets, so udp_queue_rcv_skb splits it again before wg_receive.
+	 */
+	udp_set_bit(GRO_ENABLED, sock->sk);
 }
 
 int wg_socket_init(struct wg_device *wg, u16 port)
