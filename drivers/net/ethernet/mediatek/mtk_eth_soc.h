@@ -90,6 +90,10 @@
 
 /* Frame Engine Global Configuration */
 #define MTK_FE_GLO_CFG(x)	(((x) == MTK_GMAC3_ID) ? 0x24 : 0x00)
+/* PSE ports 0-7 are disabled in FE_GLO_CFG bits 15:8, ports 8-14 in
+ * FE_GLO_CFG2 (0x24) bits 6:0.
+ */
+#define MTK_FE_LINK_DOWN_REG(x)	(((x) < 8) ? 0x00 : 0x24)
 #define MTK_FE_LINK_DOWN_P(x)	BIT(((x) + 8) % 16)
 
 /* Frame Engine Global Reset Register */
