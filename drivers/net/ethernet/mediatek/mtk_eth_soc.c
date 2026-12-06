@@ -4507,7 +4507,8 @@ static void mtk_lro_flow_disarm(struct mtk_eth *eth, int n)
 	if (!f->armed)
 		return;
 
-	mtk_m32(eth, MTK_RING_VLD, 0, MTK_LRO_CTRL_DW2_CFG(reg_map, n));
+	mtk_m32(eth, MTK_RING_VLD | MTK_RING_MYIP_VLD, 0,
+		MTK_LRO_CTRL_DW2_CFG(reg_map, n));
 	/* flush what the ring holds: request 1, then 0 */
 	mtk_m32(eth, MTK_LRO_RING_RELINQUISH_V3(n),
 		MTK_LRO_RING_RELINQUISH_V3(n), MTK_PDMA_LRO_CTRL_DW0(reg_map));
@@ -4540,8 +4541,11 @@ static void mtk_lro_flow_arm(struct mtk_eth *eth, int n)
 	/* IPv4, no VLAN ID to compare */
 	mtk_w32(eth, MTK_LRO_FRCP_IPV4_EN, MTK_LRO_CTRL_DW0_CFG(reg_map, n));
 	mtk_m32(eth, MTK_LRO_RING_VLAN_MASK, 0, MTK_LRO_CTRL_DW1_CFG(reg_map, n));
-	/* the last write arms the ring */
-	mtk_m32(eth, MTK_RING_VLD, MTK_RING_VLD, MTK_LRO_CTRL_DW2_CFG(reg_map, n));
+	/* the last write arms the ring: VLD validates the flow, MYIP_VLD the
+	 * destination address (RINGn_CTRL_DW2 has a valid bit for each)
+	 */
+	mtk_m32(eth, MTK_RING_VLD | MTK_RING_MYIP_VLD,
+		MTK_RING_VLD | MTK_RING_MYIP_VLD, MTK_LRO_CTRL_DW2_CFG(reg_map, n));
 	f->armed = true;
 	eth->lro_armed++;
 }

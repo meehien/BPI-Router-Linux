@@ -2164,6 +2164,25 @@ static void hw_lro_flows_show(struct seq_file *seq, struct mtk_eth *eth)
 	}
 	seq_printf(seq, "split (armed flow on a normal ring): %llu\n",
 		   eth->lro_split);
+	for (i = 1; i <= 4; i++) {
+		const struct mtk_reg_map *r = eth->soc->reg_map;
+
+		seq_printf(seq, "ring %d regs: sip %08x dip %08x stp_dtp %08x ctrl %08x %08x %08x %08x\n",
+			   i + 3, mtk_r32(eth, MTK_LRO_SIP_DW0_CFG(r, i)),
+			   mtk_r32(eth, MTK_LRO_DIP_DW0_CFG(r, i)),
+			   mtk_r32(eth, MTK_LRO_STP_DTP_CFG(r, i)),
+			   mtk_r32(eth, MTK_LRO_CTRL_DW0_CFG(r, i)),
+			   mtk_r32(eth, MTK_LRO_CTRL_DW1_CFG(r, i)),
+			   mtk_r32(eth, MTK_LRO_CTRL_DW2_CFG(r, i)),
+			   mtk_r32(eth, MTK_LRO_CTRL_DW3_CFG(r, i)));
+	}
+	seq_printf(seq, "lro dw0 %08x dw3 %08x ring sts %08x %08x %08x %08x\n",
+		   mtk_r32(eth, MTK_PDMA_LRO_CTRL_DW0(eth->soc->reg_map)),
+		   mtk_r32(eth, MTK_PDMA_LRO_CTRL_DW3(eth->soc->reg_map)),
+		   mtk_r32(eth, eth->soc->reg_map->pdma.lro_ctrl_dw0 + 0x28),
+		   mtk_r32(eth, eth->soc->reg_map->pdma.lro_ctrl_dw0 + 0x2c),
+		   mtk_r32(eth, eth->soc->reg_map->pdma.lro_ctrl_dw0 + 0x30),
+		   mtk_r32(eth, eth->soc->reg_map->pdma.lro_ctrl_dw0 + 0x34));
 }
 
 static int hw_lro_stats_read_wrapper(struct seq_file *seq, void *v)
