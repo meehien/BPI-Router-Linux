@@ -96,9 +96,7 @@ static ssize_t qdma_sched_show(struct file *file, char __user *user_buf,
 			 (scheduling == 1) ? "WRR" : "SP", max_rate);
 
 	for (i = 0; i < MTK_QDMA_NUM_QUEUES; i++) {
-		mtk_w32(eth, (i / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
-		sch_reg = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
-				       (i % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+		sch_reg = mtk_qtx_read(eth, i, soc->reg_map->qdma.qtx_sch);
 		if (mtk_is_netsys_v2_or_greater(eth))
 			scheduler = FIELD_GET(MTK_QTX_SCH_TX_SEL_V2, sch_reg);
 		else
@@ -205,11 +203,8 @@ static ssize_t qdma_queue_show(struct file *file, char __user *user_buf,
 	if (!buf)
 		return -ENOMEM;
 
-	mtk_w32(eth, (id / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
-	qtx_cfg = mtk_r32(eth, soc->reg_map->qdma.qtx_cfg +
-			       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
-	qtx_sch = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
-			       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+	qtx_cfg = mtk_qtx_read(eth, id, soc->reg_map->qdma.qtx_cfg);
+	qtx_sch = mtk_qtx_read(eth, id, soc->reg_map->qdma.qtx_sch);
 	if (mtk_is_netsys_v2_or_greater(eth))
 		scheduler = FIELD_GET(MTK_QTX_SCH_TX_SEL_V2, qtx_sch);
 	else
@@ -328,9 +323,7 @@ static ssize_t qdma_queue_write(struct file *file, const char __user *buf,
 	 * the bucket depth (and on v1 the leaky bucket enable) in this
 	 * register.
 	 */
-	mtk_w32(eth, (id / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
-	qtx_sch = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
-			       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+	qtx_sch = mtk_qtx_read(eth, id, soc->reg_map->qdma.qtx_sch);
 	sel = mtk_is_netsys_v2_or_greater(eth) ? MTK_QTX_SCH_TX_SEL_V2 :
 						 MTK_QTX_SCH_TX_SEL;
 	qtx_sch &= ~(sel | MTK_QTX_SCH_MIN_RATE_EN |
@@ -352,16 +345,13 @@ static ssize_t qdma_queue_write(struct file *file, const char __user *buf,
 	qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_WEIGHT, weight);
 	qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_MAN, max_rate);
 	qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_EXP, max_exp);
-	mtk_w32(eth, qtx_sch, soc->reg_map->qdma.qtx_sch +
-			      (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+	mtk_qtx_write(eth, id, soc->reg_map->qdma.qtx_sch, qtx_sch);
 
-	qtx_cfg = mtk_r32(eth, soc->reg_map->qdma.qtx_cfg +
-			       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+	qtx_cfg = mtk_qtx_read(eth, id, soc->reg_map->qdma.qtx_cfg);
 	qtx_cfg &= 0xffff0000;
 	qtx_cfg |= FIELD_PREP(MTK_QTX_CFG_HW_RESV, resv);
 	qtx_cfg |= FIELD_PREP(MTK_QTX_CFG_SW_RESV, resv);
-	mtk_w32(eth, qtx_cfg, soc->reg_map->qdma.qtx_cfg +
-			      (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+	mtk_qtx_write(eth, id, soc->reg_map->qdma.qtx_cfg, qtx_cfg);
 
 	size = strlen(line);
 	*offset += size;
@@ -889,7 +879,6 @@ static int mtketh_qos_sched_show(struct seq_file *m, void *private)
 		}
 		seq_putc(m, '\n');
 	}
-	mtk_w32(eth, 0, eth->soc->reg_map->qdma.page);
 	mutex_unlock(&eth->qos.lock);
 	return 0;
 }
@@ -963,7 +952,6 @@ static int mtketh_qos_queue_show(struct seq_file *m, void *private)
 			seq_printf(m, "%10s    ", "off");
 		seq_printf(m, "%6lu\n", FIELD_GET(MTK_QTX_SCH_MAX_RATE_WEIGHT, v));
 	}
-	mtk_w32(eth, 0, eth->soc->reg_map->qdma.page);
 	mutex_unlock(&eth->qos.lock);
 	return 0;
 }

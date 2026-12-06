@@ -1685,6 +1685,11 @@ struct mtk_eth {
 
 	spinlock_t			dim_lock;
 
+	/* QDMA_PAGE selects the bank of per-queue registers: held across the
+	 * page write and the access, page 0 selected whenever it is free
+	 */
+	spinlock_t			qdma_page_lock;
+
 	/* the FE drop counters clear on read: running totals */
 	spinlock_t			fe_drop_lock;
 	u64				fe_drop[MTK_FE_DROP_NUM];
@@ -1919,6 +1924,8 @@ u32 mtk_qos_port_queues(struct mtk_eth *eth);
 int mtk_qos_set_queue(struct mtk_eth *eth, int q, int sched, u32 min_kbps,
 		      u32 max_kbps, u32 weight);
 int mtk_qos_clear_queue(struct mtk_eth *eth, int q);
+u32 mtk_qtx_read(struct mtk_eth *eth, int q, u32 reg);
+void mtk_qtx_write(struct mtk_eth *eth, int q, u32 reg, u32 val);
 int mtk_fe_drop_count(struct mtk_eth *eth);
 const char *mtk_fe_drop_name(int i);
 void mtk_fe_drop_update(struct mtk_eth *eth);
