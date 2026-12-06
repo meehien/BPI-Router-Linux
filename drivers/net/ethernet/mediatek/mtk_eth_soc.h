@@ -30,6 +30,11 @@
 #define MTK_QDMA_NUM_QUEUES	16
 /* QDMA queues 0..2 are reserved; DSA user port N uses queue N + 3 */
 #define MTK_QDMA_DSA_QUEUE_BASE	3
+/* NETSYS v3: CPU descriptors carry a 6-bit QID, so the CPU path reaches
+ * queues 0-63 of the 128 the hardware has
+ */
+#define MTK_QDMA_CPU_QUEUES_V3	64
+#define MTK_QDMA_INFO_TX_QUE_NUM	GENMASK(15, 0)
 #define MTK_QDMA_PAGE_SIZE	2048
 #define MTK_MAX_RX_LENGTH	1536
 #define MTK_MAX_RX_LENGTH_UNIT	1024
@@ -352,8 +357,16 @@
 #define MTK_QTX_PER_PAGE	(16)
 
 /* QDMA TX Queue MIB Interface Register */
-#define MTK_MIB_ON_QTX_CFG	BIT(31)
-#define MTK_VQTX_MIB_EN		BIT(28)
+/* QTX_MIB_IF: QTX_MIB_QID selects the physical queue whose counters
+ * QTX_MIB_PCNT, _DPCNT and _BCNTL/H (+0x14..+0x20) show; MIB_RC_DIS keeps
+ * them from clearing on the read
+ */
+#define MTK_QTX_MIB_RC_DIS	BIT(29)
+#define MTK_QTX_MIB_QID		GENMASK(22, 16)
+#define MTK_QTX_MIB_PCNT	0x14
+#define MTK_QTX_MIB_DPCNT	0x18
+#define MTK_QTX_MIB_BCNTL	0x1c
+#define MTK_QTX_MIB_BCNTH	0x20
 
 /* QDMA TX Scheduler Rate Control Register */
 #define MTK_QDMA_TX_SCH			GENMASK(15, 0)
@@ -1685,6 +1698,13 @@ struct mtk_eth {
 
 	spinlock_t			dim_lock;
 
+	/* QDMA_PAGE selects the bank of per-queue registers: held across the
+	 * page write and the access, page 0 selected whenever it is free
+	 */
+	spinlock_t			qdma_page_lock;
+	/* hardware TX queues, from QDMA_INFO on NETSYS v3 */
+	int				qdma_queues;
+
 	/* the FE drop counters clear on read: running totals */
 	spinlock_t			fe_drop_lock;
 	u64				fe_drop[MTK_FE_DROP_NUM];
@@ -1918,6 +1938,10 @@ u32 mtk_qos_port_queues(struct mtk_eth *eth);
 int mtk_qos_set_queue(struct mtk_eth *eth, int q, int sched, u32 min_kbps,
 		      u32 max_kbps, u32 weight);
 int mtk_qos_clear_queue(struct mtk_eth *eth, int q);
+u32 mtk_qtx_read(struct mtk_eth *eth, int q, u32 reg);
+int mtk_cpu_queues(struct mtk_eth *eth);
+int mtk_dsa_port_queue(struct mtk_eth *eth, int mac_id, int port);
+void mtk_qtx_write(struct mtk_eth *eth, int q, u32 reg, u32 val);
 int mtk_fe_drop_count(struct mtk_eth *eth);
 const char *mtk_fe_drop_name(int i);
 void mtk_fe_drop_update(struct mtk_eth *eth);

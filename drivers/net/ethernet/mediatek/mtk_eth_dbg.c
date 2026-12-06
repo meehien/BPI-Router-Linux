@@ -96,9 +96,7 @@ static ssize_t qdma_sched_show(struct file *file, char __user *user_buf,
 			 (scheduling == 1) ? "WRR" : "SP", max_rate);
 
 	for (i = 0; i < MTK_QDMA_NUM_QUEUES; i++) {
-		mtk_w32(eth, (i / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
-		sch_reg = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
-				       (i % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+		sch_reg = mtk_qtx_read(eth, i, soc->reg_map->qdma.qtx_sch);
 		if (mtk_is_netsys_v2_or_greater(eth))
 			scheduler = FIELD_GET(MTK_QTX_SCH_TX_SEL_V2, sch_reg);
 		else
@@ -205,11 +203,8 @@ static ssize_t qdma_queue_show(struct file *file, char __user *user_buf,
 	if (!buf)
 		return -ENOMEM;
 
-	mtk_w32(eth, (id / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
-	qtx_cfg = mtk_r32(eth, soc->reg_map->qdma.qtx_cfg +
-			       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
-	qtx_sch = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
-			       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+	qtx_cfg = mtk_qtx_read(eth, id, soc->reg_map->qdma.qtx_cfg);
+	qtx_sch = mtk_qtx_read(eth, id, soc->reg_map->qdma.qtx_sch);
 	if (mtk_is_netsys_v2_or_greater(eth))
 		scheduler = FIELD_GET(MTK_QTX_SCH_TX_SEL_V2, qtx_sch);
 	else
@@ -233,22 +228,28 @@ static ssize_t qdma_queue_show(struct file *file, char __user *user_buf,
 			 "scheduler: %d\nhw resv: %d\nsw resv: %d\n", scheduler,
 			 (qtx_cfg >> 8) & 0xff, qtx_cfg & 0xff);
 
-	if (mtk_is_netsys_v2_or_greater(eth)) {
-		/* Switch to debug mode */
-		mtk_m32(eth, MTK_MIB_ON_QTX_CFG, MTK_MIB_ON_QTX_CFG, soc->reg_map->qdma.qtx_mib_if);
-		mtk_m32(eth, MTK_VQTX_MIB_EN, MTK_VQTX_MIB_EN, soc->reg_map->qdma.qtx_mib_if);
-		qtx_cfg = mtk_r32(eth, soc->reg_map->qdma.qtx_cfg +
-				       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
-		qtx_sch = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
-				       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
-		len += scnprintf(buf + len, buf_len - len,
-				 "packet count: %u\n", qtx_cfg);
-		len += scnprintf(buf + len, buf_len - len,
-				 "packet drop: %u\n\n", qtx_sch);
+	if (mtk_is_netsys_v3_or_greater(eth)) {
+		u32 mib = soc->reg_map->qdma.qtx_mib_if;
+		u32 pcnt, dpcnt, bcntl, bcnth;
 
-		/* Recover to normal mode */
-		mtk_m32(eth, MTK_MIB_ON_QTX_CFG, 0, soc->reg_map->qdma.qtx_mib_if);
-		mtk_m32(eth, MTK_VQTX_MIB_EN, 0, soc->reg_map->qdma.qtx_mib_if);
+		/* the queue's own counters, without clearing them */
+		spin_lock_bh(&eth->qdma_page_lock);
+		mtk_w32(eth, MTK_QTX_MIB_RC_DIS |
+			     FIELD_PREP(MTK_QTX_MIB_QID, id), mib);
+		pcnt = mtk_r32(eth, mib + MTK_QTX_MIB_PCNT);
+		dpcnt = mtk_r32(eth, mib + MTK_QTX_MIB_DPCNT);
+		bcntl = mtk_r32(eth, mib + MTK_QTX_MIB_BCNTL);
+		bcnth = mtk_r32(eth, mib + MTK_QTX_MIB_BCNTH);
+		mtk_w32(eth, 0, mib);
+		spin_unlock_bh(&eth->qdma_page_lock);
+
+		len += scnprintf(buf + len, buf_len - len,
+				 "tx descriptors queued: %lu\n",
+				 FIELD_GET(GENMASK(31, 16), qtx_cfg));
+		len += scnprintf(buf + len, buf_len - len,
+				 "forwarded packets: %u\ndropped packets: %u\n"
+				 "forwarded bytes: %llu\n\n", pcnt, dpcnt,
+				 ((u64)(bcnth & 0xf) << 32) | bcntl);
 	}
 
 	len += scnprintf(buf + len, buf_len - len,
@@ -303,10 +304,7 @@ static ssize_t qdma_queue_write(struct file *file, const char __user *buf,
 	    resv < 0 || resv > FIELD_MAX(MTK_QTX_CFG_SW_RESV))
 		return -EINVAL;
 
-	/* mtk_set_queue_speed() never caps a queue with weight 0 */
-	if (max_enable && !weight)
-		return -EINVAL;
-
+	/* A weight field of 0 is the largest WFQ weight, 16 */
 	if (mtk_is_netsys_v2_or_greater(eth)) {
 		if (max_rate > 10000000 || max_rate < 0 ||
 		    min_rate > 10000000 || min_rate < 0)
@@ -328,12 +326,10 @@ static ssize_t qdma_queue_write(struct file *file, const char __user *buf,
 	}
 
 	/* Only the fields this file sets are replaced: the driver also keeps
-	 * the leaky bucket size (and on v1 its enable) in this register, and
-	 * a rate limited queue with no bucket stops and hangs the QDMA.
+	 * the bucket depth (and on v1 the leaky bucket enable) in this
+	 * register.
 	 */
-	mtk_w32(eth, (id / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
-	qtx_sch = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
-			       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+	qtx_sch = mtk_qtx_read(eth, id, soc->reg_map->qdma.qtx_sch);
 	sel = mtk_is_netsys_v2_or_greater(eth) ? MTK_QTX_SCH_TX_SEL_V2 :
 						 MTK_QTX_SCH_TX_SEL;
 	qtx_sch &= ~(sel | MTK_QTX_SCH_MIN_RATE_EN |
@@ -355,16 +351,13 @@ static ssize_t qdma_queue_write(struct file *file, const char __user *buf,
 	qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_WEIGHT, weight);
 	qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_MAN, max_rate);
 	qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_EXP, max_exp);
-	mtk_w32(eth, qtx_sch, soc->reg_map->qdma.qtx_sch +
-			      (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+	mtk_qtx_write(eth, id, soc->reg_map->qdma.qtx_sch, qtx_sch);
 
-	qtx_cfg = mtk_r32(eth, soc->reg_map->qdma.qtx_cfg +
-			       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+	qtx_cfg = mtk_qtx_read(eth, id, soc->reg_map->qdma.qtx_cfg);
 	qtx_cfg &= 0xffff0000;
 	qtx_cfg |= FIELD_PREP(MTK_QTX_CFG_HW_RESV, resv);
 	qtx_cfg |= FIELD_PREP(MTK_QTX_CFG_SW_RESV, resv);
-	mtk_w32(eth, qtx_cfg, soc->reg_map->qdma.qtx_cfg +
-			      (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+	mtk_qtx_write(eth, id, soc->reg_map->qdma.qtx_cfg, qtx_cfg);
 
 	size = strlen(line);
 	*offset += size;
@@ -892,7 +885,6 @@ static int mtketh_qos_sched_show(struct seq_file *m, void *private)
 		}
 		seq_putc(m, '\n');
 	}
-	mtk_w32(eth, 0, eth->soc->reg_map->qdma.page);
 	mutex_unlock(&eth->qos.lock);
 	return 0;
 }
@@ -966,7 +958,6 @@ static int mtketh_qos_queue_show(struct seq_file *m, void *private)
 			seq_printf(m, "%10s    ", "off");
 		seq_printf(m, "%6lu\n", FIELD_GET(MTK_QTX_SCH_MAX_RATE_WEIGHT, v));
 	}
-	mtk_w32(eth, 0, eth->soc->reg_map->qdma.page);
 	mutex_unlock(&eth->qos.lock);
 	return 0;
 }
@@ -1219,7 +1210,7 @@ int mtketh_debugfs_init(struct mtk_eth *eth)
 				    &qdma_sched_fops);
 	}
 
-	for (i = 0; i < MTK_QDMA_NUM_QUEUES; i++) {
+	for (i = 0; i < mtk_cpu_queues(eth); i++) {
 		ret = snprintf(name, sizeof(name), "qdma_txq%d", i);
 		if (ret != strlen(name)) {
 			ret = -ENOMEM;

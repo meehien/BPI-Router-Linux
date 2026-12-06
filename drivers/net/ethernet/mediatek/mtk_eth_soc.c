@@ -887,11 +887,89 @@ static void mtk_set_max_mtu(struct mtk_mac *mac)
 		eth->netdev[mac->id]->max_mtu = MTK_MAX_RX_LENGTH_2K - MTK_RX_ETH_HLEN;
 }
 
+/* The per-queue QDMA registers (QTX_CFG, QTX_SCH and the others the
+ * manual lists under QDMA_PAGE) come in banks of MTK_QTX_PER_PAGE queues,
+ * selected by QDMA_PAGE. Every access goes through these two helpers: they
+ * hold qdma_page_lock across the page write and the access and leave page
+ * 0 selected, which the rest of the driver assumes (RST_SCH and RST_DRX
+ * are only valid on page 0).
+ */
+static u32 mtk_qtx_reg(struct mtk_eth *eth, int q, u32 reg)
+{
+	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+
+	if (q >= MTK_QTX_PER_PAGE && reg_map->qdma.page)
+		mtk_w32(eth, q / MTK_QTX_PER_PAGE, reg_map->qdma.page);
+
+	return reg + (q % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET;
+}
+
+static void mtk_qtx_page0(struct mtk_eth *eth, int q)
+{
+	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+
+	if (q >= MTK_QTX_PER_PAGE && reg_map->qdma.page)
+		mtk_w32(eth, 0, reg_map->qdma.page);
+}
+
+u32 mtk_qtx_read(struct mtk_eth *eth, int q, u32 reg)
+{
+	u32 val;
+
+	spin_lock_bh(&eth->qdma_page_lock);
+	val = mtk_r32(eth, mtk_qtx_reg(eth, q, reg));
+	mtk_qtx_page0(eth, q);
+	spin_unlock_bh(&eth->qdma_page_lock);
+
+	return val;
+}
+
+void mtk_qtx_write(struct mtk_eth *eth, int q, u32 reg, u32 val)
+{
+	spin_lock_bh(&eth->qdma_page_lock);
+	mtk_w32(eth, val, mtk_qtx_reg(eth, q, reg));
+	mtk_qtx_page0(eth, q);
+	spin_unlock_bh(&eth->qdma_page_lock);
+}
+
+/* The QDMA queues the CPU path can name: the netdev TX queue index is the
+ * hardware QID, and on NETSYS v3 the TX descriptor carries 6 bits of it.
+ */
+int mtk_cpu_queues(struct mtk_eth *eth)
+{
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA) &&
+	    mtk_is_netsys_v3_or_greater(eth) && eth->soc->reg_map->qdma.page)
+		return MTK_QDMA_CPU_QUEUES_V3;
+
+	return MTK_QDMA_NUM_QUEUES;
+}
+
+/* The QDMA queue a DSA user port of the switch behind GMAC mac_id sends
+ * through, from the CPU (mtk_select_queue()) and from the PPE. On NETSYS v3
+ * every conduit has its own page of 16 queues, 16 + 16 * mac_id + port, so
+ * ports of two switches never share one; the older SoCs keep 3 + port.
+ * -1 when the port has no queue of its own.
+ */
+int mtk_dsa_port_queue(struct mtk_eth *eth, int mac_id, int port)
+{
+	int q;
+
+	if (mtk_cpu_queues(eth) > MTK_QDMA_NUM_QUEUES) {
+		if (port >= MTK_QTX_PER_PAGE)
+			return -1;
+		q = MTK_QDMA_NUM_QUEUES + mac_id * MTK_QTX_PER_PAGE + port;
+	} else {
+		q = MTK_QDMA_DSA_QUEUE_BASE + port;
+	}
+
+	return q < mtk_cpu_queues(eth) ? q : -1;
+}
+
 static void mtk_set_queue_speed(struct mtk_eth *eth, unsigned int idx,
 				int speed)
 {
 	const struct mtk_soc_data *soc = eth->soc;
-	u32 ofs, val;
+	u32 val;
 
 	if (!MTK_HAS_CAPS(soc->caps, MTK_QDMA))
 		return;
@@ -994,8 +1072,7 @@ static void mtk_set_queue_speed(struct mtk_eth *eth, unsigned int idx,
 		}
 	}
 
-	ofs = MTK_QTX_OFFSET * idx;
-	mtk_w32(eth, val, soc->reg_map->qdma.qtx_sch + ofs);
+	mtk_qtx_write(eth, idx, soc->reg_map->qdma.qtx_sch, val);
 }
 
 static void mtk_gdm_mac_link_up(struct mtk_mac *mac,
@@ -3215,8 +3292,8 @@ u32 mtk_qos_port_queues(struct mtk_eth *eth)
 			continue;
 
 		dsa_switch_for_each_user_port(dp, eth->netdev[i]->dsa_ptr->ds) {
-			q = dp->index + MTK_QDMA_DSA_QUEUE_BASE;
-			if (q < MTK_QDMA_NUM_QUEUES)
+			q = mtk_dsa_port_queue(eth, i, dp->index);
+			if (q >= 0 && q < MTK_QDMA_NUM_QUEUES)
 				m |= BIT(q);
 		}
 	}
@@ -3258,20 +3335,12 @@ static u32 mtk_qos_rate(u32 kbps, u32 *exp)
 
 u32 mtk_qos_read_queue(struct mtk_eth *eth, int q)
 {
-	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
-
-	mtk_w32(eth, q / MTK_QTX_PER_PAGE, reg_map->qdma.page);
-	return mtk_r32(eth, reg_map->qdma.qtx_sch +
-			    (q % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+	return mtk_qtx_read(eth, q, eth->soc->reg_map->qdma.qtx_sch);
 }
 
 static void mtk_qos_write_queue(struct mtk_eth *eth, int q, u32 val)
 {
-	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
-
-	mtk_w32(eth, q / MTK_QTX_PER_PAGE, reg_map->qdma.page);
-	mtk_w32(eth, val, reg_map->qdma.qtx_sch +
-			  (q % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+	mtk_qtx_write(eth, q, eth->soc->reg_map->qdma.qtx_sch, val);
 }
 
 u32 mtk_qos_read_sch(struct mtk_eth *eth, int sched)
@@ -3843,7 +3912,6 @@ static void mtk_qos_restore(struct mtk_eth *eth)
 		if (eth->qos.scheds & BIT(i))
 			mtk_qos_write_sch(eth, i, eth->qos.sch[i]);
 
-	mtk_w32(eth, 0, eth->soc->reg_map->qdma.page);
 }
 
 static int mtk_tx_alloc(struct mtk_eth *eth)
@@ -3939,6 +4007,25 @@ static int mtk_tx_alloc(struct mtk_eth *eth)
 				val |= MTK_QTX_SCH_LEAKY_BUCKET_EN;
 			mtk_w32(eth, val, soc->reg_map->qdma.qtx_sch + ofs);
 			ofs += MTK_QTX_OFFSET;
+		}
+
+		/* The queues past page 0. With MIN_RATE_EN clear from reset a
+		 * queue counts as below an infinite minimum and is served
+		 * before every other one, so give them the scheduling of page
+		 * 0 (the last val above). The ones the CPU path can reach also
+		 * get page 0's buffer reserve; the rest keep reset's none.
+		 */
+		eth->qdma_queues = MTK_QDMA_NUM_QUEUES;
+		if (mtk_is_netsys_v3_or_greater(eth) && soc->reg_map->qdma.page)
+			eth->qdma_queues = clamp_t(int,
+				FIELD_GET(MTK_QDMA_INFO_TX_QUE_NUM,
+					  mtk_r32(eth, soc->reg_map->qdma.glo_cfg - 4)),
+				MTK_QDMA_NUM_QUEUES, 128);
+		for (i = MTK_QDMA_NUM_QUEUES; i < eth->qdma_queues; i++) {
+			if (i < MTK_QDMA_CPU_QUEUES_V3)
+				mtk_qtx_write(eth, i, soc->reg_map->qdma.qtx_cfg,
+					      (QDMA_RES_THRES << 8) | QDMA_RES_THRES);
+			mtk_qtx_write(eth, i, soc->reg_map->qdma.qtx_sch, val);
 		}
 		val = MTK_QDMA_TX_SCH_MAX_WFQ | (MTK_QDMA_TX_SCH_MAX_WFQ << 16);
 		mtk_w32(eth, val, soc->reg_map->qdma.tx_sch_rate);
@@ -4830,7 +4917,7 @@ static void mtk_dma_free(struct mtk_eth *eth)
 	int i, j, txqs = 1;
 
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
-		txqs = MTK_QDMA_NUM_QUEUES;
+		txqs = mtk_cpu_queues(eth);
 
 	for (i = 0; i < MTK_MAX_DEVS; i++) {
 		if (!eth->netdev[i])
@@ -5111,6 +5198,7 @@ static int mtk_device_event(struct notifier_block *n, unsigned long event, void 
 	struct net_device *ldev;
 	struct list_head *iter;
 	struct dsa_port *dp;
+	int q;
 
 	if (event != NETDEV_CHANGE)
 		return NOTIFY_DONE;
@@ -5134,20 +5222,15 @@ found:
 
 	dp = dsa_port_from_netdev(dev);
 
-	/* DSA user port N is programmed into QDMA queue
-	 * N + MTK_QDMA_DSA_QUEUE_BASE below, so the highest port this can
-	 * describe is MTK_QDMA_NUM_QUEUES - MTK_QDMA_DSA_QUEUE_BASE - 1.
-	 * Bounding dp->index on its own lets ports above that write past the
-	 * end of the queue scheduler array.
-	 */
-	if (dp->index + MTK_QDMA_DSA_QUEUE_BASE >= MTK_QDMA_NUM_QUEUES)
+	/* the port's own queue; none for ports past the last one */
+	q = mtk_dsa_port_queue(eth, mac->id, dp->index);
+	if (q < 0)
 		return NOTIFY_DONE;
 
 	if (mac->speed > 0 && mac->speed <= s.base.speed)
 		s.base.speed = 0;
 
-	mtk_set_queue_speed(eth, dp->index + MTK_QDMA_DSA_QUEUE_BASE,
-			    s.base.speed);
+	mtk_set_queue_speed(eth, q, s.base.speed);
 
 	return NOTIFY_DONE;
 }
@@ -6751,7 +6834,10 @@ static u16 mtk_select_queue(struct net_device *dev, struct sk_buff *skb,
 	int q;
 
 	if (netdev_uses_dsa(dev)) {
-		queue = skb_get_queue_mapping(skb) + 3;
+		/* the tagger put the switch port into the queue mapping */
+		q = mtk_dsa_port_queue(mac->hw, mac->id,
+				       skb_get_queue_mapping(skb));
+		queue = q >= 0 ? q : 0;
 	} else {
 		queue = mac->id;
 		q = mtk_qos_lookup(mac->hw, mac->id, skb->priority);
@@ -6883,7 +6969,7 @@ static int mtk_add_mac(struct mtk_eth *eth, struct device_node *np)
 	}
 
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
-		txqs = MTK_QDMA_NUM_QUEUES;
+		txqs = mtk_cpu_queues(eth);
 
 	eth->netdev[id] = alloc_etherdev_mqs(sizeof(*mac), txqs, 1);
 	if (!eth->netdev[id]) {
@@ -7258,6 +7344,7 @@ static int mtk_probe(struct platform_device *pdev)
 	atomic_set(&eth->reset.force, 0);
 	INIT_DELAYED_WORK(&eth->reset.monitor_work, mtk_hw_reset_monitor_work);
 	INIT_DELAYED_WORK(&eth->stats_work, mtk_stats_work);
+	spin_lock_init(&eth->qdma_page_lock);
 	spin_lock_init(&eth->fe_drop_lock);
 
 	eth->tx_dim.mode = DIM_CQ_PERIOD_MODE_START_FROM_EQE;
