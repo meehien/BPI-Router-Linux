@@ -228,22 +228,28 @@ static ssize_t qdma_queue_show(struct file *file, char __user *user_buf,
 			 "scheduler: %d\nhw resv: %d\nsw resv: %d\n", scheduler,
 			 (qtx_cfg >> 8) & 0xff, qtx_cfg & 0xff);
 
-	if (mtk_is_netsys_v2_or_greater(eth)) {
-		/* Switch to debug mode */
-		mtk_m32(eth, MTK_MIB_ON_QTX_CFG, MTK_MIB_ON_QTX_CFG, soc->reg_map->qdma.qtx_mib_if);
-		mtk_m32(eth, MTK_VQTX_MIB_EN, MTK_VQTX_MIB_EN, soc->reg_map->qdma.qtx_mib_if);
-		qtx_cfg = mtk_r32(eth, soc->reg_map->qdma.qtx_cfg +
-				       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
-		qtx_sch = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
-				       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
-		len += scnprintf(buf + len, buf_len - len,
-				 "packet count: %u\n", qtx_cfg);
-		len += scnprintf(buf + len, buf_len - len,
-				 "packet drop: %u\n\n", qtx_sch);
+	if (mtk_is_netsys_v3_or_greater(eth)) {
+		u32 mib = soc->reg_map->qdma.qtx_mib_if;
+		u32 pcnt, dpcnt, bcntl, bcnth;
 
-		/* Recover to normal mode */
-		mtk_m32(eth, MTK_MIB_ON_QTX_CFG, 0, soc->reg_map->qdma.qtx_mib_if);
-		mtk_m32(eth, MTK_VQTX_MIB_EN, 0, soc->reg_map->qdma.qtx_mib_if);
+		/* the queue's own counters, without clearing them */
+		spin_lock_bh(&eth->qdma_page_lock);
+		mtk_w32(eth, MTK_QTX_MIB_RC_DIS |
+			     FIELD_PREP(MTK_QTX_MIB_QID, id), mib);
+		pcnt = mtk_r32(eth, mib + MTK_QTX_MIB_PCNT);
+		dpcnt = mtk_r32(eth, mib + MTK_QTX_MIB_DPCNT);
+		bcntl = mtk_r32(eth, mib + MTK_QTX_MIB_BCNTL);
+		bcnth = mtk_r32(eth, mib + MTK_QTX_MIB_BCNTH);
+		mtk_w32(eth, 0, mib);
+		spin_unlock_bh(&eth->qdma_page_lock);
+
+		len += scnprintf(buf + len, buf_len - len,
+				 "tx descriptors queued: %lu\n",
+				 FIELD_GET(GENMASK(31, 16), qtx_cfg));
+		len += scnprintf(buf + len, buf_len - len,
+				 "forwarded packets: %u\ndropped packets: %u\n"
+				 "forwarded bytes: %llu\n\n", pcnt, dpcnt,
+				 ((u64)(bcnth & 0xf) << 32) | bcntl);
 	}
 
 	len += scnprintf(buf + len, buf_len - len,
@@ -1204,7 +1210,7 @@ int mtketh_debugfs_init(struct mtk_eth *eth)
 				    &qdma_sched_fops);
 	}
 
-	for (i = 0; i < MTK_QDMA_NUM_QUEUES; i++) {
+	for (i = 0; i < mtk_cpu_queues(eth); i++) {
 		ret = snprintf(name, sizeof(name), "qdma_txq%d", i);
 		if (ret != strlen(name)) {
 			ret = -ENOMEM;
