@@ -4257,11 +4257,14 @@ static int mtk_hwlro_rx_init(struct mtk_eth *eth)
 	u32 lro_ctrl_dw0 = 0, lro_ctrl_dw3 = 0;
 	int i;
 
-	/* set LRO rings to auto-learn modes */
-	ring_ctrl_dw2 |= MTK_RING_AUTO_LERAN_MODE;
-
-	/* validate LRO ring */
-	ring_ctrl_dw2 |= MTK_RING_VLD;
+	/* NETSYS v3: the rings start in forced_port mode and invalid, so the
+	 * engine only takes a flow once one is programmed and validated. The
+	 * older SoCs keep auto-learn mode on valid rings.
+	 */
+	if (mtk_is_netsys_v3_or_greater(eth))
+		ring_ctrl_dw2 |= MTK_RING_FORCED_PORT_MODE;
+	else
+		ring_ctrl_dw2 |= MTK_RING_AUTO_LERAN_MODE | MTK_RING_VLD;
 
 	/* set AGE timer (unit: 20us) */
 	ring_ctrl_dw2 |= MTK_RING_AGE_TIME_H;
@@ -4296,9 +4299,13 @@ static int mtk_hwlro_rx_init(struct mtk_eth *eth)
 	/* auto-learn score delta setting */
 	mtk_w32(eth, MTK_HW_LRO_REPLACE_DELTA, MTK_PDMA_LRO_ALT_SCORE_DELTA(reg_map));
 
-	/* set refresh timer for altering flows to 1 sec. (unit: 20us) */
-	mtk_w32(eth, (MTK_HW_LRO_TIMER_UNIT << 16) | MTK_HW_LRO_REFRESH_TIME,
-		reg_map->pdma.lro_alt_timer);
+	/* set refresh timer for altering flows to 1 sec. (unit: 20us); the
+	 * MT7988A manual lists no register at this address
+	 */
+	if (!mtk_is_netsys_v3_or_greater(eth))
+		mtk_w32(eth, (MTK_HW_LRO_TIMER_UNIT << 16) |
+			     MTK_HW_LRO_REFRESH_TIME,
+			reg_map->pdma.lro_alt_timer);
 
 	if (mtk_is_netsys_v3_or_greater(eth)) {
 		/* LRO_SDL is bits 31:16; replace it, as the buffer length
@@ -4308,7 +4315,13 @@ static int mtk_hwlro_rx_init(struct mtk_eth *eth)
 			(MTK_PDMA_LRO_SDL + eth->rx_buf_len) <<
 			MTK_RX_CFG_SDL_OFFSET, reg_map->pdma.rx_cfg);
 
-		lro_ctrl_dw0 |= MTK_PDMA_LRO_SDL << MTK_CTRL_DW0_SDL_OFFSET;
+		/* the aggregate may fill the LRO buffer (ADMA_RX_CFG LRO_SDL
+		 * above): the engine closes an aggregate once this length less
+		 * what it holds drops below MIN_RXD_SDL0 (rx_buf_len), so with
+		 * MTK_PDMA_LRO_SDL alone it closed them at 12288 - rx_buf_len
+		 */
+		lro_ctrl_dw0 |= (MTK_PDMA_LRO_SDL + eth->rx_buf_len) <<
+				MTK_CTRL_DW0_SDL_OFFSET;
 	} else {
 		/* set HW LRO mode & the max aggregation count for rx packets */
 		lro_ctrl_dw3 |= MTK_ADMA_MODE | (MTK_HW_LRO_MAX_AGG_CNT & 0xff);
@@ -4317,8 +4330,14 @@ static int mtk_hwlro_rx_init(struct mtk_eth *eth)
 	/* enable max 4-depth VLAN support including switch special tag */
 	lro_ctrl_dw3 |= MTK_LRO_VLAN_VID_CMP_DEPTH | MTK_LRO_VLAN_EN;
 
-	/* the minimal remaining room of SDL0 in RXD for lro aggregation */
-	lro_ctrl_dw3 |= MTK_LRO_MIN_RXD_SDL;
+	/* the minimal remaining room of SDL0 in RXD for lro aggregation; on
+	 * NETSYS v3 it must be at least what the MACs accept (mtk_set_mcr_max_rx)
+	 */
+	if (mtk_is_netsys_v3_or_greater(eth))
+		lro_ctrl_dw3 |= FIELD_PREP(MTK_LRO_MIN_RXD_SDL_MASK,
+					   eth->rx_buf_len);
+	else
+		lro_ctrl_dw3 |= MTK_LRO_MIN_RXD_SDL;
 
 	/* enable HW LRO */
 	lro_ctrl_dw0 |= MTK_LRO_EN;
@@ -4352,7 +4371,14 @@ static void mtk_hwlro_rx_uninit(struct mtk_eth *eth)
 	u32 val;
 	int i;
 
-	if (mtk_is_netsys_v1(eth)) {
+	if (mtk_is_netsys_v3_or_greater(eth)) {
+		/* flush the aggregated packets: request 1, then 0 */
+		mtk_m32(eth, MTK_LRO_RING_RELINQUISH_REQ(eth),
+			MTK_LRO_RING_RELINQUISH_REQ(eth),
+			MTK_PDMA_LRO_CTRL_DW0(reg_map));
+		mtk_m32(eth, MTK_LRO_RING_RELINQUISH_REQ(eth), 0,
+			MTK_PDMA_LRO_CTRL_DW0(reg_map));
+	} else if (mtk_is_netsys_v1(eth)) {
 		/* relinquish lro rings, flush aggregated packets */
 		mtk_w32(eth, MTK_LRO_RING_RELINQUISH_REQ(eth), MTK_PDMA_LRO_CTRL_DW0(reg_map));
 
@@ -4387,6 +4413,13 @@ static void mtk_hwlro_val_ipaddr(struct mtk_eth *eth, int idx, u32 ip)
 
 	mtk_w32(eth, ip, MTK_LRO_DIP_DW0_CFG(reg_map, idx));
 
+	/* a destination rule needs an auto-learn ring (NETSYS v3 rings
+	 * start in forced_port mode)
+	 */
+	if (mtk_is_netsys_v3_or_greater(eth))
+		reg_val = (reg_val & ~MTK_RING_OP_MODE_MASK) |
+			  MTK_RING_AUTO_LERAN_MODE | MTK_RING_VLD;
+
 	/* validate the IP setting */
 	mtk_w32(eth, (reg_val | MTK_RING_MYIP_VLD), MTK_LRO_CTRL_DW2_CFG(reg_map, idx));
 }
@@ -4398,8 +4431,14 @@ static void mtk_hwlro_inval_ipaddr(struct mtk_eth *eth, int idx)
 
 	reg_val = mtk_r32(eth, MTK_LRO_CTRL_DW2_CFG(reg_map, idx));
 
-	/* invalidate the IP setting */
-	mtk_w32(eth, (reg_val & ~MTK_RING_MYIP_VLD), MTK_LRO_CTRL_DW2_CFG(reg_map, idx));
+	/* invalidate the IP setting; NETSYS v3 also takes the ring back to
+	 * forced_port mode, invalid
+	 */
+	reg_val &= ~MTK_RING_MYIP_VLD;
+	if (mtk_is_netsys_v3_or_greater(eth))
+		reg_val = (reg_val & ~(MTK_RING_OP_MODE_MASK | MTK_RING_VLD)) |
+			  MTK_RING_FORCED_PORT_MODE;
+	mtk_w32(eth, reg_val, MTK_LRO_CTRL_DW2_CFG(reg_map, idx));
 
 	mtk_w32(eth, 0, MTK_LRO_DIP_DW0_CFG(reg_map, idx));
 }
