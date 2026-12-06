@@ -30,6 +30,11 @@
 #define MTK_QDMA_NUM_QUEUES	16
 /* QDMA queues 0..2 are reserved; DSA user port N uses queue N + 3 */
 #define MTK_QDMA_DSA_QUEUE_BASE	3
+/* NETSYS v3: CPU descriptors carry a 6-bit QID, so the CPU path reaches
+ * queues 0-63 of the 128 the hardware has
+ */
+#define MTK_QDMA_CPU_QUEUES_V3	64
+#define MTK_QDMA_INFO_TX_QUE_NUM	GENMASK(15, 0)
 #define MTK_QDMA_PAGE_SIZE	2048
 #define MTK_MAX_RX_LENGTH	1536
 #define MTK_MAX_RX_LENGTH_UNIT	1024
@@ -1689,6 +1694,8 @@ struct mtk_eth {
 	 * page write and the access, page 0 selected whenever it is free
 	 */
 	spinlock_t			qdma_page_lock;
+	/* hardware TX queues, from QDMA_INFO on NETSYS v3 */
+	int				qdma_queues;
 
 	/* the FE drop counters clear on read: running totals */
 	spinlock_t			fe_drop_lock;

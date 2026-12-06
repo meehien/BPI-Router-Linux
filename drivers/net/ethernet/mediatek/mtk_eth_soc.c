@@ -3973,6 +3973,25 @@ static int mtk_tx_alloc(struct mtk_eth *eth)
 			mtk_w32(eth, val, soc->reg_map->qdma.qtx_sch + ofs);
 			ofs += MTK_QTX_OFFSET;
 		}
+
+		/* The queues past page 0. With MIN_RATE_EN clear from reset a
+		 * queue counts as below an infinite minimum and is served
+		 * before every other one, so give them the scheduling of page
+		 * 0 (the last val above). The ones the CPU path can reach also
+		 * get page 0's buffer reserve; the rest keep reset's none.
+		 */
+		eth->qdma_queues = MTK_QDMA_NUM_QUEUES;
+		if (mtk_is_netsys_v3_or_greater(eth) && soc->reg_map->qdma.page)
+			eth->qdma_queues = clamp_t(int,
+				FIELD_GET(MTK_QDMA_INFO_TX_QUE_NUM,
+					  mtk_r32(eth, soc->reg_map->qdma.glo_cfg - 4)),
+				MTK_QDMA_NUM_QUEUES, 128);
+		for (i = MTK_QDMA_NUM_QUEUES; i < eth->qdma_queues; i++) {
+			if (i < MTK_QDMA_CPU_QUEUES_V3)
+				mtk_qtx_write(eth, i, soc->reg_map->qdma.qtx_cfg,
+					      (QDMA_RES_THRES << 8) | QDMA_RES_THRES);
+			mtk_qtx_write(eth, i, soc->reg_map->qdma.qtx_sch, val);
+		}
 		val = MTK_QDMA_TX_SCH_MAX_WFQ | (MTK_QDMA_TX_SCH_MAX_WFQ << 16);
 		mtk_w32(eth, val, soc->reg_map->qdma.tx_sch_rate);
 		if (mtk_is_netsys_v2_or_greater(eth))
