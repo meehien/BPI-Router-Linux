@@ -6137,22 +6137,35 @@ static int mtk_do_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
 	return -EOPNOTSUPP;
 }
 
+static void mtk_fe_ppe_link_down(struct mtk_eth *eth, bool down)
+{
+	static const struct {
+		enum mtk_pse_port port;
+		u64 cap;
+	} ppe[] = {
+		{ PSE_PPE0_PORT, 0 },
+		{ PSE_PPE1_PORT, MTK_RSTCTRL_PPE1 },
+		{ PSE_PPE2_PORT, MTK_RSTCTRL_PPE2 },
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(ppe); i++) {
+		u32 bit = MTK_FE_LINK_DOWN_P(ppe[i].port);
+
+		if (ppe[i].cap && !MTK_HAS_CAPS(eth->soc->caps, ppe[i].cap))
+			continue;
+		mtk_m32(eth, bit, down ? bit : 0,
+			MTK_FE_LINK_DOWN_REG(ppe[i].port));
+	}
+}
+
 static void mtk_prepare_for_reset(struct mtk_eth *eth)
 {
 	u32 val;
 	int i;
 
 	/* set FE PPE ports link down */
-	for (i = MTK_GMAC1_ID;
-	     i <= (mtk_is_netsys_v3_or_greater(eth) ? MTK_GMAC3_ID : MTK_GMAC2_ID);
-	     i += 2) {
-		val = mtk_r32(eth, MTK_FE_GLO_CFG(i)) | MTK_FE_LINK_DOWN_P(PSE_PPE0_PORT);
-		if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE1))
-			val |= MTK_FE_LINK_DOWN_P(PSE_PPE1_PORT);
-		if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE2))
-			val |= MTK_FE_LINK_DOWN_P(PSE_PPE2_PORT);
-		mtk_w32(eth, val, MTK_FE_GLO_CFG(i));
-	}
+	mtk_fe_ppe_link_down(eth, true);
 
 	/* adjust PPE configurations to prepare for reset */
 	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
@@ -6172,7 +6185,6 @@ static void mtk_pending_work(struct work_struct *work)
 {
 	struct mtk_eth *eth = container_of(work, struct mtk_eth, pending_work);
 	unsigned long restart = 0;
-	u32 val;
 	int i;
 
 	rtnl_lock();
@@ -6214,17 +6226,7 @@ static void mtk_pending_work(struct work_struct *work)
 	}
 
 	/* set FE PPE ports link up */
-	for (i = MTK_GMAC1_ID;
-	     i <= (mtk_is_netsys_v3_or_greater(eth) ? MTK_GMAC3_ID : MTK_GMAC2_ID);
-	     i += 2) {
-		val = mtk_r32(eth, MTK_FE_GLO_CFG(i)) & ~MTK_FE_LINK_DOWN_P(PSE_PPE0_PORT);
-		if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE1))
-			val &= ~MTK_FE_LINK_DOWN_P(PSE_PPE1_PORT);
-		if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE2))
-			val &= ~MTK_FE_LINK_DOWN_P(PSE_PPE2_PORT);
-
-		mtk_w32(eth, val, MTK_FE_GLO_CFG(i));
-	}
+	mtk_fe_ppe_link_down(eth, false);
 
 	clear_bit(MTK_RESETTING, &eth->state);
 
