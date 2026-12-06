@@ -43,11 +43,6 @@ static int mtk_msg_level = -1;
 module_param_named(msg_level, mtk_msg_level, int, 0);
 MODULE_PARM_DESC(msg_level, "Message level (-1=defaults,0=none,...,16=all)");
 
-static bool qtx_sch_guard = true;
-module_param(qtx_sch_guard, bool, 0644);
-MODULE_PARM_DESC(qtx_sch_guard,
-		 "Bounds-check the DSA port to QDMA queue mapping (default 1)");
-
 static bool napi_threaded;
 module_param(napi_threaded, bool, 0444);
 MODULE_PARM_DESC(napi_threaded,
@@ -5110,12 +5105,8 @@ found:
 	 * Bounding dp->index on its own lets ports above that write past the
 	 * end of the queue scheduler array.
 	 */
-	if (qtx_sch_guard) {
-		if (dp->index + MTK_QDMA_DSA_QUEUE_BASE >= MTK_QDMA_NUM_QUEUES)
-			return NOTIFY_DONE;
-	} else if (dp->index >= MTK_QDMA_NUM_QUEUES) {
+	if (dp->index + MTK_QDMA_DSA_QUEUE_BASE >= MTK_QDMA_NUM_QUEUES)
 		return NOTIFY_DONE;
-	}
 
 	if (mac->speed > 0 && mac->speed <= s.base.speed)
 		s.base.speed = 0;
