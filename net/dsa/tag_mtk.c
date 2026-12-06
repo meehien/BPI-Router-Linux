@@ -34,7 +34,8 @@ static struct sk_buff *mtk_tag_xmit(struct sk_buff *skb,
 	 * corrupted. With tags enabled, we need to make sure that packets are
 	 * at least 68 bytes (including FCS and tag).
 	 */
-	eth_skb_pad(skb);
+	if (eth_skb_pad(skb))
+		return NULL;
 
 	/* Build the special tag after the MAC Source Address. If VLAN header
 	 * is present, it's required that VLAN header and special tag is
