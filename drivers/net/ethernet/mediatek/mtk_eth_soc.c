@@ -4119,7 +4119,7 @@ static int mtk_hwlro_rx_init(struct mtk_eth *eth)
 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
 	const struct mtk_soc_data *soc = eth->soc;
 	u32 lro_ctrl_dw0 = 0, lro_ctrl_dw3 = 0;
-	int i, val;
+	int i;
 
 	/* set LRO rings to auto-learn modes */
 	ring_ctrl_dw2 |= MTK_RING_AUTO_LERAN_MODE;
@@ -4165,9 +4165,12 @@ static int mtk_hwlro_rx_init(struct mtk_eth *eth)
 		reg_map->pdma.lro_alt_timer);
 
 	if (mtk_is_netsys_v3_or_greater(eth)) {
-		val = mtk_r32(eth, reg_map->pdma.rx_cfg);
-		mtk_w32(eth, val | ((MTK_PDMA_LRO_SDL + eth->rx_buf_len) <<
-			MTK_RX_CFG_SDL_OFFSET), reg_map->pdma.rx_cfg);
+		/* LRO_SDL is bits 31:16; replace it, as the buffer length
+		 * changes with the MTU
+		 */
+		mtk_m32(eth, GENMASK(31, MTK_RX_CFG_SDL_OFFSET),
+			(MTK_PDMA_LRO_SDL + eth->rx_buf_len) <<
+			MTK_RX_CFG_SDL_OFFSET, reg_map->pdma.rx_cfg);
 
 		lro_ctrl_dw0 |= MTK_PDMA_LRO_SDL << MTK_CTRL_DW0_SDL_OFFSET;
 	} else {
