@@ -98,6 +98,7 @@
 
 /* MSRCTL1 bits 10, 7 and 0: state of the bus to the sensing devices, 0 = idle */
 #define LVTS_BUS_STATUS			(BIT(10) | BIT(7) | BIT(0))
+#define LVTS_DEVICE_ACCESS_START	BIT(24)
 #define LVTS_BUS_IDLE_TIMEOUT_US	200
 
 #define LVTS_MINIMUM_THRESHOLD		20000
@@ -1050,8 +1051,9 @@ static int lvts_write_config(struct device *dev, struct lvts_ctrl *lvts_ctrl,
 	 * over the sensor bus. A command written while the previous one is still
 	 * on the bus is lost, and the sensing device then stays half configured
 	 * until the next boot, with readings that are valid but on a wrong scale.
-	 * Where the controller shows the bus state, give it the time MediaTek
-	 * gives it to take the command and then wait until the bus is idle.
+	 * Where the controller shows the bus state, wait until it has cleared
+	 * DEVICE_ACCESS_START, which it does when the access transaction is
+	 * done, and then until the bus is idle.
 	 */
 	for (i = 0; i < nr_cmds; i++) {
 		writel(cmds[i], LVTS_CONFIG(lvts_ctrl->base));
@@ -1060,7 +1062,15 @@ static int lvts_write_config(struct device *dev, struct lvts_ctrl *lvts_ctrl,
 			continue;
 		}
 
-		usleep_range(5, 15);
+		ret = readl_poll_timeout(LVTS_CONFIG(lvts_ctrl->base), value,
+					 !(value & LVTS_DEVICE_ACCESS_START), 2,
+					 LVTS_BUS_IDLE_TIMEOUT_US);
+		if (ret) {
+			dev_err(dev, "sensor bus command 0x%08x not done (CONFIG 0x%08x)\n",
+				cmds[i], value);
+			return ret;
+		}
+
 		ret = readl_poll_timeout(LVTS_MSRCTL1(lvts_ctrl->base), value,
 					 !(value & LVTS_BUS_STATUS), 2,
 					 LVTS_BUS_IDLE_TIMEOUT_US);
