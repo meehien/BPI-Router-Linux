@@ -2149,6 +2149,23 @@ static int hw_lro_stats_read_v2(struct seq_file *seq, void *v)
 	return 0;
 }
 
+static void hw_lro_flows_show(struct seq_file *seq, struct mtk_eth *eth)
+{
+	int i;
+
+	seq_puts(seq, "\nforced_port flows (always counted):\n");
+	for (i = 0; i < ARRAY_SIZE(eth->lro_flow); i++) {
+		const struct mtk_lro_flow *f = &eth->lro_flow[i];
+
+		seq_printf(seq, "ring %d: %s %pI4:%u -> %pI4:%u, superframes %llu, segments %llu\n",
+			   i + 4, !f->used ? "free" : f->armed ? "armed" : "stored",
+			   &f->sip, ntohs(f->sport), &f->dip, ntohs(f->dport),
+			   eth->lro_super[i], eth->lro_segs[i]);
+	}
+	seq_printf(seq, "split (armed flow on a normal ring): %llu\n",
+		   eth->lro_split);
+}
+
 static int hw_lro_stats_read_wrapper(struct seq_file *seq, void *v)
 {
 	struct mtk_eth *eth = g_eth;
@@ -2157,6 +2174,8 @@ static int hw_lro_stats_read_wrapper(struct seq_file *seq, void *v)
 		hw_lro_stats_read_v2(seq, v);
 	else
 		hw_lro_stats_read_v1(seq, v);
+	if (mtk_is_netsys_v3_or_greater(eth))
+		hw_lro_flows_show(seq, eth);
 
 	return 0;
 }

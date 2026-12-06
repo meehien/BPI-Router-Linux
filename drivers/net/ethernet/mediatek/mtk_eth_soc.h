@@ -237,6 +237,15 @@
 /* RINGn_CTRL_DW2 OP_MODE 7:6 and the two valid bits (NETSYS v3) */
 #define MTK_RING_OP_MODE_MASK		GENMASK(7, 6)
 #define MTK_RING_FORCED_PORT_MODE	(0x2 << 6)
+/* NETSYS v3 per-ring flow registers of a forced_port ring (MT7988A manual:
+ * RINGn_STP_DTP_DW, RINGn_DIP_DW0..3, RINGn_SIP_DW0..3, RINGn_CTRL_DW0)
+ */
+#define MTK_LRO_STP_DTP_CFG(reg_map, x)	(MTK_LRO_DIP_DW0_CFG(reg_map, x) - 0x4)
+#define MTK_LRO_SIP_DW0_CFG(reg_map, x)	(MTK_LRO_DIP_DW0_CFG(reg_map, x) + 0x10)
+#define MTK_LRO_CTRL_DW0_CFG(reg_map, x)	(MTK_LRO_CTRL_DW1_CFG(reg_map, x) - 0x4)
+#define MTK_LRO_FRCP_IPV4_EN		BIT(1)
+#define MTK_LRO_RING_VLAN_MASK		GENMASK(21, 0)
+#define MTK_LRO_RING_RELINQUISH_V3(n)	BIT(23 + (n))
 
 #define MTK_CTRL_DW0_SDL_OFFSET	(3)
 
@@ -1709,6 +1718,18 @@ struct mtk_eth {
 	spinlock_t			qdma_page_lock;
 	/* hardware TX queues, from QDMA_INFO on NETSYS v3 */
 	int				qdma_queues;
+
+	/* NETSYS v3 LRO: one exact TCP flow per forced_port ring */
+	struct mtk_lro_flow {
+		__be32		sip, dip;	/* peer, local */
+		__be16		sport, dport;	/* peer, local */
+		int		mac;
+		bool		used, armed;
+	}				lro_flow[4];
+	int				lro_armed;
+	u64				lro_super[4];	/* superframes per ring */
+	u64				lro_segs[4];	/* segments in them */
+	u64				lro_split;	/* armed flow on a normal ring */
 
 	/* the FE drop counters clear on read: running totals */
 	spinlock_t			fe_drop_lock;
