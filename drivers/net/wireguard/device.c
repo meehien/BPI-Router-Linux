@@ -355,7 +355,7 @@ static int wg_newlink(struct net_device *dev,
 		goto err_destroy_packet_crypt;
 
 	ret = wg_packet_queue_init(&wg->decrypt_queue, wg_packet_decrypt_worker,
-				   MAX_QUEUED_PACKETS);
+				   MAX_QUEUED_RX_PACKETS);
 	if (ret < 0)
 		goto err_free_encrypt_queue;
 

@@ -50,7 +50,11 @@ enum limits {
 	MAX_TIMER_HANDSHAKES = 90 / REKEY_TIMEOUT,
 	MAX_QUEUED_INCOMING_HANDSHAKES = 4096, /* TODO: replace this with DQL */
 	MAX_STAGED_PACKETS = 128,
-	MAX_QUEUED_PACKETS = 1024 /* TODO: replace this with DQL */
+	MAX_QUEUED_PACKETS = 1024, /* TODO: replace this with DQL */
+	/* the most a peer's receive queue may hold; its limit follows the rate
+	 * at which the peer's packets go up (wg_peer_rx_rate)
+	 */
+	MAX_QUEUED_RX_PACKETS = 8192
 };
 
 enum message_type {

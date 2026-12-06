@@ -16,9 +16,174 @@
 #include <linux/inetdevice.h>
 #include <net/udp_tunnel.h>
 #include <net/ipv6.h>
+#include <net/ip6_checksum.h>
+#include <net/ip6_tunnel.h>
+
+/* A run of encrypted packets leaves as one UDP GSO packet, so routing,
+ * netfilter, conntrack and the qdisc see it once instead of once per packet,
+ * and the stack splits it again in front of the device. The packets after the
+ * first are chained as its frag_list (SKB_GSO_FRAGLIST), each with its own IP
+ * and UDP header as in the lists GRO builds, so the split only unchains them
+ * and each one keeps its own length and DS field. Only the first packet has to
+ * be gso_size long; it is the largest, which keeps the stack's MTU check true.
+ * The split leaves the segments' checksum state as it is, so each checksum is
+ * left to the device when it can do it and computed here when it cannot.
+ */
+static void run_udp_header(struct sk_buff *skb, unsigned int len, bool offload,
+			   __be16 sport, __be16 dport, __sum16 (*check)(unsigned int, __wsum,
+			   const void *, const void *), const void *saddr, const void *daddr)
+{
+	struct udphdr *uh = __skb_push(skb, sizeof(*uh));
+
+	skb_reset_transport_header(skb);
+	uh->source = sport;
+	uh->dest = dport;
+	uh->len = htons(len);
+	uh->check = 0;
+	if (offload) {
+		uh->check = ~check(len, 0, saddr, daddr);
+		skb->ip_summed = CHECKSUM_PARTIAL;
+		skb->csum_start = skb_transport_header(skb) - skb->head;
+		skb->csum_offset = offsetof(struct udphdr, check);
+	} else {
+		uh->check = check(len, skb_checksum(skb, 0, len, 0), saddr, daddr) ?: CSUM_MANGLED_0;
+		skb->ip_summed = CHECKSUM_NONE;
+	}
+}
+
+static __sum16 udp4_check(unsigned int len, __wsum base, const void *saddr, const void *daddr)
+{
+	return udp_v4_check(len, *(const __be32 *)saddr, *(const __be32 *)daddr, base);
+}
+
+/* Links the packets of list behind skb, whose UDP header is already in place.
+ * Each one gets its UDP header and then its network header from push_net.
+ */
+static void run_link(struct sk_buff *skb, struct sk_buff *list, bool offload,
+		     __be16 sport, __be16 dport,
+		     __sum16 (*check)(unsigned int, __wsum, const void *, const void *),
+		     const void *saddr, const void *daddr, unsigned int nethdr_len,
+		     void (*push_net)(struct sk_buff *, u8, const void *), const void *net)
+{
+	unsigned int segs = 1, len = skb->len - sizeof(struct udphdr);
+	struct sk_buff *more, *next;
+
+	skb_list_walk_safe(list, more, next) {
+		u8 ds = PACKET_CB(more)->ds;
+
+		/* skb_segment_list wants unowned segments, and a run's packets
+		 * all have the head's owner (tx_run_add). An owned packet hands
+		 * its socket charge to the head without its destructor
+		 * running, and the split gives each segment its share back
+		 * (__udp_gso_segment_list), so TCP small queues count every
+		 * packet until it is sent.
+		 */
+		skb->truesize += more->truesize;
+		more->destructor = NULL;
+		more->sk = NULL;
+		run_udp_header(more, more->len + sizeof(struct udphdr), offload, sport,
+			       dport, check, saddr, daddr);
+		push_net(more, ds, net);
+		__skb_pull(more, nethdr_len + sizeof(struct udphdr));
+		skb->len += more->len;
+		skb->data_len += more->len;
+		++segs;
+	}
+	skb_shinfo(skb)->frag_list = list;
+	skb_shinfo(skb)->gso_size = len;
+	skb_shinfo(skb)->gso_segs = segs;
+	skb_shinfo(skb)->gso_type = SKB_GSO_UDP_L4 | SKB_GSO_FRAGLIST;
+	/* As in GRO's fraglist packets, the head's length covers the whole
+	 * packet until the split sets it back, while its checksum is for its
+	 * own datagram. A receiver that gets the packet whole trims it to this.
+	 */
+	udp_hdr(skb)->len = htons(skb->len);
+}
+
+struct run4_net {
+	__be32 saddr, daddr;
+	u8 ttl;
+};
+
+static void push_ip4(struct sk_buff *skb, u8 ds, const void *arg)
+{
+	const struct run4_net *n = arg;
+	struct iphdr *iph = skb_push(skb, sizeof(*iph));
+
+	skb_reset_network_header(skb);
+	/* id, tot_len and check are set when the run is split */
+	*iph = (struct iphdr){ .version = 4, .ihl = sizeof(*iph) >> 2, .tos = ds,
+			       .ttl = n->ttl, .protocol = IPPROTO_UDP,
+			       .saddr = n->saddr, .daddr = n->daddr };
+}
+
+static void send4_run(struct sock *sock, struct rtable *rt, struct sk_buff *skb,
+		      struct sk_buff *more, struct flowi4 *fl, u8 ds, u8 ttl)
+{
+	bool offload = rt->dst.dev->features & (NETIF_F_IP_CSUM | NETIF_F_HW_CSUM);
+	struct run4_net n = { fl->saddr, fl->daddr, ttl };
+
+	run_udp_header(skb, skb->len + sizeof(struct udphdr), offload, fl->fl4_sport,
+		       fl->fl4_dport, udp4_check, &fl->saddr, &fl->daddr);
+	run_link(skb, more, offload, fl->fl4_sport, fl->fl4_dport, udp4_check,
+		 &fl->saddr, &fl->daddr, sizeof(struct iphdr), push_ip4, &n);
+	iptunnel_xmit(sock, rt, skb, fl->saddr, fl->daddr, IPPROTO_UDP, ds, ttl, 0,
+		      false, 0);
+}
+
+#if IS_ENABLED(CONFIG_IPV6)
+static __sum16 udp6_check(unsigned int len, __wsum base, const void *saddr, const void *daddr)
+{
+	return udp_v6_check(len, saddr, daddr, base);
+}
+
+struct run6_net {
+	const struct in6_addr *saddr, *daddr;
+	u8 ttl;
+};
+
+static void push_ip6(struct sk_buff *skb, u8 ds, const void *arg)
+{
+	const struct run6_net *n = arg;
+	struct ipv6hdr *ip6h = skb_push(skb, sizeof(*ip6h));
+
+	skb_reset_network_header(skb);
+	/* payload_len is set when the run is split */
+	ip6_flow_hdr(ip6h, ds, 0);
+	ip6h->payload_len = 0;
+	ip6h->nexthdr = IPPROTO_UDP;
+	ip6h->hop_limit = n->ttl;
+	ip6h->saddr = *n->saddr;
+	ip6h->daddr = *n->daddr;
+}
+
+static void send6_run(struct sock *sock, struct dst_entry *dst, struct sk_buff *skb,
+		      struct sk_buff *more, struct flowi6 *fl, u8 ds, u8 ttl)
+{
+	bool offload = dst->dev->features & (NETIF_F_IPV6_CSUM | NETIF_F_HW_CSUM);
+	struct run6_net n = { &fl->saddr, &fl->daddr, ttl };
+	struct ipv6hdr *ip6h;
+
+	run_udp_header(skb, skb->len + sizeof(struct udphdr), offload, fl->fl6_sport,
+		       fl->fl6_dport, udp6_check, &fl->saddr, &fl->daddr);
+	run_link(skb, more, offload, fl->fl6_sport, fl->fl6_dport, udp6_check,
+		 &fl->saddr, &fl->daddr, sizeof(struct ipv6hdr), push_ip6, &n);
+	skb_dst_set(skb, dst);
+	ip6h = skb_push(skb, sizeof(*ip6h));
+	skb_reset_network_header(skb);
+	ip6_flow_hdr(ip6h, ds, 0);
+	ip6h->payload_len = htons(skb->len - sizeof(*ip6h));
+	ip6h->nexthdr = IPPROTO_UDP;
+	ip6h->hop_limit = ttl;
+	ip6h->daddr = fl->daddr;
+	ip6h->saddr = fl->saddr;
+	ip6tunnel_xmit(sock, skb, skb->dev, 0);
+}
+#endif
 
 static int send4(struct wg_device *wg, struct sk_buff *skb,
-		 struct endpoint *endpoint, u8 ds, struct dst_cache *cache)
+		 struct endpoint *endpoint, u8 ds, struct dst_cache *cache,
+		 struct sk_buff *more)
 {
 	struct flowi4 fl = {
 		.saddr = endpoint->src4.s_addr,
@@ -82,6 +247,10 @@ static int send4(struct wg_device *wg, struct sk_buff *skb,
 	}
 
 	skb->ignore_df = 1;
+	if (more) {
+		send4_run(sock, rt, skb, more, &fl, ds, ip4_dst_hoplimit(&rt->dst));
+		goto out;
+	}
 	udp_tunnel_xmit_skb(rt, sock, skb, fl.saddr, fl.daddr, ds,
 			    ip4_dst_hoplimit(&rt->dst), 0, fl.fl4_sport,
 			    fl.fl4_dport, false, false, 0);
@@ -89,13 +258,15 @@ static int send4(struct wg_device *wg, struct sk_buff *skb,
 
 err:
 	kfree_skb(skb);
+	kfree_skb_list(more);
 out:
 	rcu_read_unlock_bh();
 	return ret;
 }
 
 static int send6(struct wg_device *wg, struct sk_buff *skb,
-		 struct endpoint *endpoint, u8 ds, struct dst_cache *cache)
+		 struct endpoint *endpoint, u8 ds, struct dst_cache *cache,
+		 struct sk_buff *more)
 {
 #if IS_ENABLED(CONFIG_IPV6)
 	struct flowi6 fl = {
@@ -148,6 +319,10 @@ static int send6(struct wg_device *wg, struct sk_buff *skb,
 	}
 
 	skb->ignore_df = 1;
+	if (more) {
+		send6_run(sock, dst, skb, more, &fl, ds, ip6_dst_hoplimit(dst));
+		goto out;
+	}
 	udp_tunnel6_xmit_skb(dst, sock, skb, skb->dev, &fl.saddr, &fl.daddr, ds,
 			     ip6_dst_hoplimit(dst), 0, fl.fl6_sport,
 			     fl.fl6_dport, false, 0);
@@ -155,29 +330,36 @@ static int send6(struct wg_device *wg, struct sk_buff *skb,
 
 err:
 	kfree_skb(skb);
+	kfree_skb_list(more);
 out:
 	rcu_read_unlock_bh();
 	return ret;
 #else
 	kfree_skb(skb);
+	kfree_skb_list(more);
 	return -EAFNOSUPPORT;
 #endif
 }
 
+/* Sends skb and the run chained on skb->next (see WG_RUN_MAX_PAYLOAD). */
 int wg_socket_send_skb_to_peer(struct wg_peer *peer, struct sk_buff *skb, u8 ds)
 {
-	size_t skb_len = skb->len;
+	struct sk_buff *more = skb->next, *next;
+	size_t skb_len = 0;
 	int ret = -EAFNOSUPPORT;
+
+	for (next = skb; next; next = next->next)
+		skb_len += next->len;
 
 	read_lock_bh(&peer->endpoint_lock);
 	if (peer->endpoint.addr.sa_family == AF_INET)
 		ret = send4(peer->device, skb, &peer->endpoint, ds,
-			    &peer->endpoint_cache);
+			    &peer->endpoint_cache, more);
 	else if (peer->endpoint.addr.sa_family == AF_INET6)
 		ret = send6(peer->device, skb, &peer->endpoint, ds,
-			    &peer->endpoint_cache);
+			    &peer->endpoint_cache, more);
 	else
-		dev_kfree_skb(skb);
+		kfree_skb_list(skb);
 	if (likely(!ret))
 		peer->tx_bytes += skb_len;
 	read_unlock_bh(&peer->endpoint_lock);
@@ -221,9 +403,9 @@ int wg_socket_send_buffer_as_reply_to_skb(struct wg_device *wg,
 	skb_put_data(skb, buffer, len);
 
 	if (endpoint.addr.sa_family == AF_INET)
-		ret = send4(wg, skb, &endpoint, 0, NULL);
+		ret = send4(wg, skb, &endpoint, 0, NULL, NULL);
 	else if (endpoint.addr.sa_family == AF_INET6)
-		ret = send6(wg, skb, &endpoint, 0, NULL);
+		ret = send6(wg, skb, &endpoint, 0, NULL, NULL);
 	/* No other possibilities if the endpoint is valid, which it is,
 	 * as we checked above.
 	 */
@@ -343,6 +525,22 @@ static void set_sock_opts(struct socket *sock)
 	sock->sk->sk_allocation = GFP_ATOMIC;
 	sock->sk->sk_sndbuf = INT_MAX;
 	sk_set_memalloc(sock->sk);
+	/* GRO merges a peer's datagrams, so the input path and the socket lookup
+	 * run once per merged packet. The socket does not accept UDP_L4 GSO
+	 * packets, so udp_queue_rcv_skb splits it again before wg_receive.
+	 */
+	udp_set_bit(GRO_ENABLED, sock->sk);
+}
+
+/* setup_udp_tunnel_sock turns on the conversion of CHECKSUM_UNNECESSARY to
+ * CHECKSUM_COMPLETE, which tunnels use for the checksum of the inner packet.
+ * WireGuard sets the decrypted packet's checksum state itself, and with the
+ * conversion on, udp_rcv_segment splits a GRO packet computing the checksum
+ * of every segment in software, although the device has checked them.
+ */
+static void no_csum_convert(struct sock *sk)
+{
+	inet_dec_convert_csum(sk);
 }
 
 int wg_socket_init(struct wg_device *wg, u16 port)
@@ -390,6 +588,7 @@ retry:
 	}
 	set_sock_opts(new4);
 	setup_udp_tunnel_sock(net, new4->sk, &cfg);
+	no_csum_convert(new4->sk);
 
 #if IS_ENABLED(CONFIG_IPV6)
 	if (ipv6_mod_enabled()) {
@@ -405,6 +604,7 @@ retry:
 		}
 		set_sock_opts(new6);
 		setup_udp_tunnel_sock(net, new6->sk, &cfg);
+		no_csum_convert(new6->sk);
 	}
 #endif
 
