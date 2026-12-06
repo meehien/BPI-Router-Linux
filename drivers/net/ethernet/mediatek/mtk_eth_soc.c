@@ -26,6 +26,7 @@
 #include <linux/phy/phy.h>
 #include <linux/jhash.h>
 #include <linux/bitfield.h>
+#include <linux/iopoll.h>
 #include <net/gso.h>
 #include <net/dsa.h>
 #include <net/dst_metadata.h>
@@ -4537,6 +4538,27 @@ static void mtk_rss_params_init(struct mtk_eth *eth)
 			ethtool_rxfh_indir_default(i, eth->soc->rss_num);
 }
 
+/* RSS_CFG_REQ pauses the hash engine after the current packet; the manual
+ * requires waiting for RSS_CFG_RDY before any other RSS register is
+ * changed, RSS_EN included. *cfg gets the configuration word with the
+ * request set.
+ */
+static int mtk_rss_pause(struct mtk_eth *eth, u32 *cfg)
+{
+	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+	u32 val;
+	int err;
+
+	*cfg = mtk_r32(eth, reg_map->pdma.rss_glo_cfg) | MTK_RSS_CFG_REQ;
+	mtk_w32(eth, *cfg, reg_map->pdma.rss_glo_cfg);
+	err = read_poll_timeout(mtk_r32, val, val & MTK_RSS_CFG_RDY, 1,
+				1000, false, eth, reg_map->pdma.rss_glo_cfg);
+	if (err)
+		dev_warn(eth->dev, "RSS did not accept the pause request\n");
+
+	return err;
+}
+
 static int mtk_rss_init(struct mtk_eth *eth)
 {
 	const struct mtk_soc_data *soc = eth->soc;
@@ -4563,8 +4585,12 @@ static int mtk_rss_init(struct mtk_eth *eth)
 		mtk_w32(eth, val, reg_map->pdma.lro_ctrl_dw0);
 	}
 
+	/* Pause; the hash engine is still disabled here, so a timeout is
+	 * only reported
+	 */
+	mtk_rss_pause(eth, &val);
+
 	/* Hash Type */
-	val = mtk_r32(eth, reg_map->pdma.rss_glo_cfg);
 	val |= MTK_RSS_IPV4_STATIC_HASH;
 	val |= MTK_RSS_IPV6_STATIC_HASH;
 	mtk_w32(eth, val, reg_map->pdma.rss_glo_cfg);
@@ -4577,10 +4603,6 @@ static int mtk_rss_init(struct mtk_eth *eth)
 	for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE / 16; i++)
 		mtk_w32(eth, mtk_rss_indr_table(rss_params, i),
 			MTK_RSS_INDR_TABLE_DW(reg_map, i));
-
-	/* Pause */
-	val |= MTK_RSS_CFG_REQ;
-	mtk_w32(eth, val, reg_map->pdma.rss_glo_cfg);
 
 	/* Enable RSS */
 	val |= MTK_RSS_EN;
@@ -4606,10 +4628,8 @@ static void mtk_rss_uninit(struct mtk_eth *eth)
 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
 	u32 val;
 
-	/* Pause */
-	val = mtk_r32(eth, reg_map->pdma.rss_glo_cfg);
-	val |= MTK_RSS_CFG_REQ;
-	mtk_w32(eth, val, reg_map->pdma.rss_glo_cfg);
+	/* Pause; on a timeout disable it anyway, as before */
+	mtk_rss_pause(eth, &val);
 
 	/* Disable RSS */
 	val &= ~(MTK_RSS_EN);
@@ -6689,8 +6709,10 @@ static int mtk_set_rxfh(struct net_device *dev, struct ethtool_rxfh_param *rxfh,
 	/* Pause, as mtk_rss_init() and mtk_rss_uninit() do around every
 	 * other change to the hash engine's configuration
 	 */
-	val = mtk_r32(eth, reg_map->pdma.rss_glo_cfg);
-	mtk_w32(eth, val | MTK_RSS_CFG_REQ, reg_map->pdma.rss_glo_cfg);
+	if (mtk_rss_pause(eth, &val)) {
+		mtk_w32(eth, val & ~MTK_RSS_CFG_REQ, reg_map->pdma.rss_glo_cfg);
+		return -ETIMEDOUT;
+	}
 
 	if (rxfh->key) {
 		memcpy(rss_params->hash_key, rxfh->key,
