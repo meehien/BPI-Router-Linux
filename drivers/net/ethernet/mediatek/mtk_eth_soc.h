@@ -805,6 +805,11 @@
 #define MTK_FE_DROP_FQ		0x244
 #define MTK_FE_DROP_FC		0x248
 #define MTK_FE_DROP_PPE		0x24C
+/* NETSYS v3: drops by PPE0 and PPE2, and by PSE port disabled per port */
+#define MTK_FE_DROP_PPE0	0x2A0
+#define MTK_FE_DROP_PPE2	0x29C
+#define MTK_FE_DROP_PD(p)	((p) < 7 ? 0x268 - (p) * 4 : 0x2a8 - (p) * 4)
+#define MTK_FE_DROP_NUM		(3 + 2 + 15)
 
 #define MTK_MAC_FSM(x)		(0x1010C + ((x) * 0x100))
 
@@ -1680,6 +1685,10 @@ struct mtk_eth {
 
 	spinlock_t			dim_lock;
 
+	/* the FE drop counters clear on read: running totals */
+	spinlock_t			fe_drop_lock;
+	u64				fe_drop[MTK_FE_DROP_NUM];
+
 	u32				rx_buf_len;
 	struct dim			rx_dim;
 
@@ -1909,6 +1918,9 @@ u32 mtk_qos_port_queues(struct mtk_eth *eth);
 int mtk_qos_set_queue(struct mtk_eth *eth, int q, int sched, u32 min_kbps,
 		      u32 max_kbps, u32 weight);
 int mtk_qos_clear_queue(struct mtk_eth *eth, int q);
+int mtk_fe_drop_count(struct mtk_eth *eth);
+const char *mtk_fe_drop_name(int i);
+void mtk_fe_drop_update(struct mtk_eth *eth);
 int mtk_qos_set_sched(struct mtk_eth *eth, int sched, bool wfq, u32 kbps);
 int mtk_qos_set_map(struct mtk_eth *eth, struct net_device *dev, bool def,
 		    u32 prio, int q);
