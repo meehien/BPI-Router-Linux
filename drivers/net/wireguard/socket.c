@@ -525,6 +525,22 @@ static void set_sock_opts(struct socket *sock)
 	sock->sk->sk_allocation = GFP_ATOMIC;
 	sock->sk->sk_sndbuf = INT_MAX;
 	sk_set_memalloc(sock->sk);
+	/* GRO merges a peer's datagrams, so the input path and the socket lookup
+	 * run once per merged packet. The socket does not accept UDP_L4 GSO
+	 * packets, so udp_queue_rcv_skb splits it again before wg_receive.
+	 */
+	udp_set_bit(GRO_ENABLED, sock->sk);
+}
+
+/* setup_udp_tunnel_sock turns on the conversion of CHECKSUM_UNNECESSARY to
+ * CHECKSUM_COMPLETE, which tunnels use for the checksum of the inner packet.
+ * WireGuard sets the decrypted packet's checksum state itself, and with the
+ * conversion on, udp_rcv_segment splits a GRO packet computing the checksum
+ * of every segment in software, although the device has checked them.
+ */
+static void no_csum_convert(struct sock *sk)
+{
+	inet_dec_convert_csum(sk);
 }
 
 int wg_socket_init(struct wg_device *wg, u16 port)
@@ -572,6 +588,7 @@ retry:
 	}
 	set_sock_opts(new4);
 	setup_udp_tunnel_sock(net, new4->sk, &cfg);
+	no_csum_convert(new4->sk);
 
 #if IS_ENABLED(CONFIG_IPV6)
 	if (ipv6_mod_enabled()) {
@@ -587,6 +604,7 @@ retry:
 		}
 		set_sock_opts(new6);
 		setup_udp_tunnel_sock(net, new6->sk, &cfg);
+		no_csum_convert(new6->sk);
 	}
 #endif
 

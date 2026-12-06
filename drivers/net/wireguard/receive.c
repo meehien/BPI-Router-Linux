@@ -265,7 +265,17 @@ static bool decrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair)
 	 */
 	offset = -skb_network_offset(skb);
 	skb_push(skb, offset);
-	num_frags = skb_cow_data(skb, 0, &trailer);
+	/* As in esp_input(): a packet that is not cloned and has no frag list
+	 * and no frags shared with user pages owns its pages, so it is
+	 * decrypted where it is. With GRO on the socket every packet arrives
+	 * like this, as a segment whose payload is in page frags, and
+	 * skb_cow_data() would copy each of them into a new linear head.
+	 */
+	if (!skb_cloned(skb) && !skb_has_frag_list(skb) &&
+	    !skb_has_shared_frag(skb))
+		num_frags = skb_shinfo(skb)->nr_frags + 1;
+	else
+		num_frags = skb_cow_data(skb, 0, &trailer);
 	offset += sizeof(struct message_data);
 	skb_pull(skb, offset);
 	if (unlikely(num_frags < 0 || num_frags > ARRAY_SIZE(sg)))
