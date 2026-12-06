@@ -165,7 +165,6 @@ struct lvts_data {
 	u16 group_interval;
 	u16 filter_interval;
 	u16 sensor_interval;
-	u32 msr_timeout_us;	/* 0: LVTS_MSR_READ_TIMEOUT_US */
 	int hw_reset_temp;	/* millicelsius, 0: no hardware thermal reset */
 };
 
@@ -185,6 +184,7 @@ struct lvts_ctrl {
 	u32 calibration[LVTS_SENSOR_MAX];
 	u8 valid_sensor_mask;
 	int mode;
+	u32 msr_timeout_us;	/* 0: LVTS_MSR_READ_TIMEOUT_US */
 	void __iomem *base;
 	int low_thresh;
 	int high_thresh;
@@ -351,7 +351,7 @@ static int lvts_get_temp(struct thermal_zone_device *tz, int *temp)
 	struct lvts_ctrl *lvts_ctrl = container_of(lvts_sensor, struct lvts_ctrl,
 						   sensors[lvts_sensor->id]);
 	const struct lvts_data *lvts_data = lvts_ctrl->lvts_data;
-	u32 timeout = lvts_data->msr_timeout_us ?: LVTS_MSR_READ_TIMEOUT_US;
+	u32 timeout = lvts_ctrl->msr_timeout_us ?: LVTS_MSR_READ_TIMEOUT_US;
 	void __iomem *msr = lvts_sensor->msr;
 	u32 value;
 	int rc;
@@ -1229,6 +1229,43 @@ static int lvts_ctrl_calibrate(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 	return 0;
 }
 
+/*
+ * A new reading sets the valid bit of the measurement register and reading
+ * the register clears it, so a read waits for the next reading of its
+ * sensor. With the sampling programmed in MSRCTL0, MONCTL1 and MONCTL2 the
+ * controller goes through all its sensors once per round:
+ *
+ *   round = unit * (sensors * (samples * filter + sensor) + group)
+ *   unit  = period_unit * 256 / 26 MHz
+ *
+ * Wait for two rounds, or LVTS_MSR_READ_TIMEOUT_US when the sampling is
+ * left at its defaults.
+ */
+static u32 lvts_msr_timeout_us(const struct lvts_ctrl *lvts_ctrl)
+{
+	static const u8 samples[] = { 1, 2, 4, 6, 10, 18 };
+	const struct lvts_data *lvts_data = lvts_ctrl->lvts_data;
+	unsigned int nr_sensors = hweight8(lvts_ctrl->valid_sensor_mask);
+	u64 unit_ns, round;
+
+	if (!lvts_data->period_unit ||
+	    lvts_data->hw_filter >= ARRAY_SIZE(samples))
+		return 0;
+
+	if (!nr_sensors)
+		nr_sensors = LVTS_SENSOR_MAX;
+
+	unit_ns = div_u64((u64)lvts_data->period_unit * 256 * NSEC_PER_SEC,
+			  26000000);
+	round = (u64)nr_sensors * (samples[lvts_data->hw_filter] *
+				   max_t(u16, lvts_data->filter_interval, 1) +
+				   lvts_data->sensor_interval) +
+		lvts_data->group_interval;
+
+	return max_t(u32, DIV_ROUND_UP_ULL(2 * round * unit_ns, NSEC_PER_USEC),
+		     LVTS_MSR_READ_TIMEOUT_US);
+}
+
 static int lvts_ctrl_configure(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 {
 	u32 value;
@@ -1273,6 +1310,8 @@ static int lvts_ctrl_configure(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 	value = lvts_ctrl->lvts_data->hw_filter;
 	value |= value << 9 | value << 6 | value << 3;
 	writel(value, LVTS_MSRCTL0(lvts_ctrl->base));
+
+	lvts_ctrl->msr_timeout_us = lvts_msr_timeout_us(lvts_ctrl);
 
 	/*
 	 * LVTS_MONCTL1 : Period unit and group interval configuration
@@ -2116,7 +2155,6 @@ static const struct lvts_data mt7988_lvts_ap_data = {
 	.group_interval	= 1,
 	.filter_interval = 1,
 	.sensor_interval = 1,
-	.msr_timeout_us	= 4000,
 	.hw_reset_temp	= 125000,
 };
 
