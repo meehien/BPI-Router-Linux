@@ -1404,6 +1404,56 @@ void mtk_stats_update_mac(struct mtk_mac *mac)
 	u64_stats_update_end(&hw_stats->syncp);
 }
 
+/* Names and offsets of the FE drop counters, in the order of eth->fe_drop.
+ * Only the first three exist before NETSYS v3.
+ */
+static const struct {
+	const char *name;
+	u32 reg;
+} mtk_fe_drop_regs[MTK_FE_DROP_NUM] = {
+	{ "free_queue", MTK_FE_DROP_FQ },
+	{ "flow_control", MTK_FE_DROP_FC },
+	{ "ppe1", MTK_FE_DROP_PPE },
+	{ "ppe0", MTK_FE_DROP_PPE0 },
+	{ "ppe2", MTK_FE_DROP_PPE2 },
+	{ "port0_disabled", MTK_FE_DROP_PD(0) },
+	{ "port1_disabled", MTK_FE_DROP_PD(1) },
+	{ "port2_disabled", MTK_FE_DROP_PD(2) },
+	{ "port3_disabled", MTK_FE_DROP_PD(3) },
+	{ "port4_disabled", MTK_FE_DROP_PD(4) },
+	{ "port5_disabled", MTK_FE_DROP_PD(5) },
+	{ "port6_disabled", MTK_FE_DROP_PD(6) },
+	{ "port7_disabled", MTK_FE_DROP_PD(7) },
+	{ "port8_disabled", MTK_FE_DROP_PD(8) },
+	{ "port9_disabled", MTK_FE_DROP_PD(9) },
+	{ "port10_disabled", MTK_FE_DROP_PD(10) },
+	{ "port11_disabled", MTK_FE_DROP_PD(11) },
+	{ "port12_disabled", MTK_FE_DROP_PD(12) },
+	{ "port13_disabled", MTK_FE_DROP_PD(13) },
+	{ "port14_disabled", MTK_FE_DROP_PD(14) },
+};
+
+int mtk_fe_drop_count(struct mtk_eth *eth)
+{
+	return mtk_is_netsys_v3_or_greater(eth) ? MTK_FE_DROP_NUM : 3;
+}
+
+const char *mtk_fe_drop_name(int i)
+{
+	return mtk_fe_drop_regs[i].name;
+}
+
+/* Add the counters read since the last call to the running totals */
+void mtk_fe_drop_update(struct mtk_eth *eth)
+{
+	int i, n = mtk_fe_drop_count(eth);
+
+	spin_lock_bh(&eth->fe_drop_lock);
+	for (i = 0; i < n; i++)
+		eth->fe_drop[i] += mtk_r32(eth, mtk_fe_drop_regs[i].reg);
+	spin_unlock_bh(&eth->fe_drop_lock);
+}
+
 static void mtk_stats_update(struct mtk_eth *eth)
 {
 	int i;
@@ -1437,6 +1487,7 @@ static void mtk_stats_work(struct work_struct *work)
 		local_bh_disable();
 		mtk_stats_update(eth);
 		local_bh_enable();
+		mtk_fe_drop_update(eth);
 	}
 
 	schedule_delayed_work(&eth->stats_work, MTK_STATS_DRAIN_TIMEOUT);
@@ -7231,6 +7282,7 @@ static int mtk_probe(struct platform_device *pdev)
 	atomic_set(&eth->reset.force, 0);
 	INIT_DELAYED_WORK(&eth->reset.monitor_work, mtk_hw_reset_monitor_work);
 	INIT_DELAYED_WORK(&eth->stats_work, mtk_stats_work);
+	spin_lock_init(&eth->fe_drop_lock);
 
 	eth->tx_dim.mode = DIM_CQ_PERIOD_MODE_START_FROM_EQE;
 	INIT_WORK(&eth->tx_dim.work, mtk_dim_tx);

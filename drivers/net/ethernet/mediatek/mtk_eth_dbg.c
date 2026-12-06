@@ -1740,6 +1740,7 @@ static int dbg_regs_read(struct seq_file *seq, void *v)
 {
 	struct mtk_eth *eth = g_eth;
 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+	int i;
 
 	seq_puts(seq, "   <<DEBUG REG DUMP>>\n");
 
@@ -1807,12 +1808,10 @@ static int dbg_regs_read(struct seq_file *seq, void *v)
 		   mtk_r32(eth, reg_map->qdma.fsm));
 	seq_printf(seq, "| FE_PSE_FREE	: %08x |\n",
 		   mtk_r32(eth, MTK_FE_PSE_FREE));
-	seq_printf(seq, "| FE_DROP_FQ	: %08x |\n",
-		   mtk_r32(eth, MTK_FE_DROP_FQ));
-	seq_printf(seq, "| FE_DROP_FC	: %08x |\n",
-		   mtk_r32(eth, MTK_FE_DROP_FC));
-	seq_printf(seq, "| FE_DROP_PPE	: %08x |\n",
-		   mtk_r32(eth, MTK_FE_DROP_PPE));
+	mtk_fe_drop_update(eth);
+	for (i = 0; i < mtk_fe_drop_count(eth); i++)
+		seq_printf(seq, "| FE_DROP %s	: %llu (total) |\n",
+			   mtk_fe_drop_name(i), eth->fe_drop[i]);
 	seq_printf(seq, "| GDM1_IG_CTRL	: %08x |\n",
 		   mtk_r32(eth, MTK_GDMA_FWD_CFG(0)));
 	seq_printf(seq, "| GDM2_IG_CTRL	: %08x |\n",
