@@ -92,6 +92,14 @@ static int mtk_msg_level = -1;
 module_param_named(msg_level, mtk_msg_level, int, 0);
 MODULE_PARM_DESC(msg_level, "Message level (-1=defaults,0=none,...,16=all)");
 
+/* Frame engine reset when the DMA monitor finds a hang or a transmit times
+ * out. Read at probe; debugfs mtketh/reset switches it at run time.
+ */
+static bool dma_recovery = true;
+module_param(dma_recovery, bool, 0444);
+MODULE_PARM_DESC(dma_recovery,
+		 "Reset the frame engine on a DMA hang or a transmit timeout (default on; debugfs mtketh/reset switches it at run time)");
+
 static bool napi_threaded;
 module_param(napi_threaded, bool, 0444);
 MODULE_PARM_DESC(napi_threaded,
@@ -7017,12 +7025,15 @@ static void mtk_hw_reset_monitor_work(struct work_struct *work)
 
 	/* DMA stuck checks */
 	if (mtk_hw_check_dma_hang(eth)) {
-		if (atomic_read(&eth->reset.force))
+		if (atomic_read(&eth->reset.force)) {
+			dev_warn(eth->dev, "%s hang: resetting the frame engine\n",
+				 eth->reset.hang_branch);
 			schedule_work(&eth->pending_work);
-		else
+		} else {
 			dev_err_ratelimited(eth->dev,
 					    "%s hang detected, automatic recovery is disabled (echo 2 > /sys/kernel/debug/mtketh/reset to enable)\n",
 					    eth->reset.hang_branch);
+		}
 	}
 
 out:
@@ -8573,7 +8584,7 @@ static int mtk_probe(struct platform_device *pdev)
 
 	eth->rx_dim.mode = DIM_CQ_PERIOD_MODE_START_FROM_EQE;
 	INIT_WORK(&eth->rx_dim.work, mtk_dim_rx);
-	atomic_set(&eth->reset.force, 0);
+	atomic_set(&eth->reset.force, dma_recovery);
 	INIT_DELAYED_WORK(&eth->reset.monitor_work, mtk_hw_reset_monitor_work);
 	INIT_DELAYED_WORK(&eth->stats_work, mtk_stats_work);
 	spin_lock_init(&eth->qdma_page_lock);
