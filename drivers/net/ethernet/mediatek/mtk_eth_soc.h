@@ -1730,7 +1730,21 @@ struct mtk_eth {
 		 */
 		bool		paused, hold_set;
 		u32		hold;
+		/* chosen by the driver (lro-auto), not an ethtool rule;
+		 * last: jiffies of the last superframe; sf_mark: the
+		 * ring's superframe count at the last candidate event
+		 */
+		bool		auto_sel;
+		unsigned long	last;
+		u64		sf_mark;
 	}				lro_flow[4];
+	int				lro_auto;	/* ports with lro-auto */
+	struct notifier_block		lro_inet_nb;
+	/* lro-auto: flows put on a ring, flows refused (ECN-capable or
+	 * no established local socket), candidates with every ring busy
+	 */
+	u64				lro_auto_add, lro_auto_skip;
+	u64				lro_auto_full;
 	spinlock_t			lro_lock;	/* ring arm state */
 	int				lro_armed;
 	int				lro_paused;
@@ -1803,6 +1817,7 @@ struct mtk_mac {
 	u32				hwlro_ip[MTK_MAX_LRO_IP_CNT];
 	int				hwlro_ip_cnt;
 	bool				hwlro_force;
+	bool				lro_auto;	/* lro-auto flag */
 	unsigned int			syscfg0;
 	struct notifier_block		device_notifier;
 };

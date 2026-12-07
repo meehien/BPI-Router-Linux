@@ -2158,14 +2158,19 @@ static void hw_lro_flows_show(struct seq_file *seq, struct mtk_eth *eth)
 		const struct mtk_lro_flow *f = &eth->lro_flow[i];
 
 		seq_printf(seq, "ring %d: %s %pI4:%u -> %pI4:%u, superframes %llu, segments %llu, length repaired %llu, dropped %llu\n",
-			   i + 4, !f->used ? "free" : f->armed ? "armed" :
-			   f->paused ? "paused" : "stored",
+			   i + 4, !f->used ? "free" : f->auto_sel ?
+			   (f->armed ? "auto armed" : f->paused ? "auto paused" :
+			    "auto") :
+			   f->armed ? "armed" : f->paused ? "paused" : "stored",
 			   &f->sip, ntohs(f->sport), &f->dip, ntohs(f->dport),
 			   eth->lro_super[i], eth->lro_segs[i],
 			   eth->lro_fixed[i], eth->lro_dropped[i]);
 	}
 	seq_printf(seq, "split (armed flow on a normal ring): %llu\n",
 		   eth->lro_split);
+	seq_printf(seq, "lro-auto ports %d: flows put on a ring %llu, refused (ECN-capable or not local) %llu, every ring busy %llu\n",
+		   eth->lro_auto, eth->lro_auto_add, eth->lro_auto_skip,
+		   eth->lro_auto_full);
 	for (i = 1; i <= 4; i++) {
 		const struct mtk_reg_map *r = eth->soc->reg_map;
 

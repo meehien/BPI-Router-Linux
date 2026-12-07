@@ -18,6 +18,7 @@
 #include <linux/if_vlan.h>
 #include <linux/reset.h>
 #include <linux/tcp.h>
+#include <linux/inetdevice.h>
 #include <linux/interrupt.h>
 #include <linux/pinctrl/devinfo.h>
 #include <linux/phylink.h>
@@ -49,6 +50,41 @@ static void mtk_lro_superframe(struct mtk_eth *eth, int idx,
 static void mtk_lro_split_check(struct mtk_eth *eth, struct sk_buff *skb);
 static bool mtk_lro_hdr_check(struct mtk_eth *eth, int idx,
 			      struct sk_buff *skb, u32 rxd6);
+static void mtk_lro_candidate(struct mtk_eth *eth, struct mtk_mac *mac,
+			      int ring_no, struct sk_buff *skb);
+static void mtk_lro_auto_end(struct mtk_eth *eth, int idx,
+			     struct sk_buff *skb);
+
+/* A bulk flow: MTK_LRO_RUN frames with one PPE entry in one poll of a
+ * normal ring. The frames of the flows that share a ring interleave, so
+ * they are counted per PPE entry, in one slot per LRO ring. The limit is
+ * the NAPI budget shared by that many flows, so that each of four bulk
+ * flows on one ring is still seen in a full poll.
+ */
+#define MTK_LRO_RUN_SLOTS	4
+#define MTK_LRO_RUN		(NAPI_POLL_WEIGHT / MTK_LRO_RUN_SLOTS)
+
+struct mtk_lro_run {
+	u32 hash;
+	int n;
+};
+
+/* count a frame of a PPE entry; true when its flow reaches MTK_LRO_RUN */
+static bool mtk_lro_run_count(struct mtk_lro_run *run, u32 hash)
+{
+	int i, slot = 0;
+
+	for (i = 0; i < MTK_LRO_RUN_SLOTS; i++) {
+		if (run[i].n && run[i].hash == hash)
+			return ++run[i].n == MTK_LRO_RUN;
+		if (run[i].n < run[slot].n)
+			slot = i;
+	}
+	/* a new entry takes a free slot, else the one with the fewest frames */
+	run[slot].hash = hash;
+	run[slot].n = 1;
+	return false;
+}
 
 static int mtk_msg_level = -1;
 module_param_named(msg_level, mtk_msg_level, int, 0);
@@ -2683,6 +2719,7 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
 	struct mtk_rx_dma_v2 *rxd, trxd;
 	int done = 0, bytes = 0;
 	dma_addr_t dma_addr = DMA_MAPPING_ERROR;
+	struct mtk_lro_run lro_run[MTK_LRO_RUN_SLOTS] = {};
 	int ppe_idx = 0;
 
 	if (unlikely(!ring))
@@ -2891,8 +2928,20 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
 				}
 				mtk_lro_superframe(eth, ring->ring_no - 4, skb,
 						   trxd.rxd6);
-			} else if (unlikely(eth->lro_armed || eth->lro_paused)) {
-				mtk_lro_split_check(eth, skb);
+				if (unlikely(eth->lro_auto))
+					mtk_lro_auto_end(eth, lro, skb);
+			} else {
+				if (unlikely(eth->lro_armed || eth->lro_paused))
+					mtk_lro_split_check(eth, skb);
+				if (unlikely(eth->lro_auto) &&
+				    hash != MTK_RXD5_FOE_ENTRY) {
+					struct mtk_mac *m = netdev_priv(netdev);
+
+					if (mtk_lro_run_count(lro_run, hash) && m->lro_auto)
+						mtk_lro_candidate(eth, m,
+								  ring->ring_no,
+								  skb);
+				}
 			}
 		}
 
@@ -4415,6 +4464,12 @@ static int mtk_hwlro_rx_init(struct mtk_eth *eth)
 
 			eth->lro_flow[i - 1].armed = false;
 			eth->lro_flow[i - 1].paused = false;
+			/* the driver finds its flows again if they last */
+			if (f->auto_sel) {
+				eth->lro_flow[i - 1].used = false;
+				eth->lro_flow[i - 1].auto_sel = false;
+				continue;
+			}
 			if (f->used && eth->netdev[f->mac] &&
 			    mtk_hwlro_active(eth->netdev[f->mac]))
 				mtk_lro_flow_arm(eth, i);
@@ -4556,11 +4611,11 @@ static void mtk_lro_ring_stop(struct mtk_eth *eth, int n)
 		MTK_PDMA_LRO_CTRL_DW0(reg_map));
 }
 
-static void mtk_lro_flow_disarm(struct mtk_eth *eth, int n)
+/* lro_lock held */
+static void __mtk_lro_flow_disarm(struct mtk_eth *eth, int n)
 {
 	struct mtk_lro_flow *f = &eth->lro_flow[n - 1];
 
-	spin_lock_bh(&eth->lro_lock);
 	if (f->paused) {
 		f->paused = false;
 		eth->lro_paused--;
@@ -4571,6 +4626,62 @@ static void mtk_lro_flow_disarm(struct mtk_eth *eth, int n)
 		eth->lro_armed--;
 	}
 	mtk_lro_wcomp(eth);
+}
+
+/* lro_lock held */
+static void __mtk_lro_flow_arm(struct mtk_eth *eth, int n)
+{
+	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+	struct mtk_lro_flow *f = &eth->lro_flow[n - 1];
+	int i;
+
+	if (!f->used || f->armed)
+		return;
+	if (f->paused) {
+		f->paused = false;
+		eth->lro_paused--;
+	}
+
+	/* invalid while the flow is written; forced_port mode */
+	mtk_m32(eth, MTK_RING_VLD | MTK_RING_MYIP_VLD | MTK_RING_OP_MODE_MASK,
+		MTK_RING_FORCED_PORT_MODE, MTK_LRO_CTRL_DW2_CFG(reg_map, n));
+	for (i = 0; i < 4; i++) {
+		mtk_w32(eth, i ? 0 : ntohl(f->sip),
+			MTK_LRO_SIP_DW0_CFG(reg_map, n) + 4 * i);
+		mtk_w32(eth, i ? 0 : ntohl(f->dip),
+			MTK_LRO_DIP_DW0_CFG(reg_map, n) + 4 * i);
+	}
+	mtk_w32(eth, (ntohs(f->sport) << 16) | ntohs(f->dport),
+		MTK_LRO_STP_DTP_CFG(reg_map, n));
+	/* IPv4, no VLAN ID to compare */
+	mtk_w32(eth, MTK_LRO_FRCP_IPV4_EN, MTK_LRO_CTRL_DW0_CFG(reg_map, n));
+	mtk_m32(eth, MTK_LRO_RING_VLAN_MASK, 0, MTK_LRO_CTRL_DW1_CFG(reg_map, n));
+	/* the last write arms the ring: VLD validates the flow, MYIP_VLD the
+	 * destination address (RINGn_CTRL_DW2 has a valid bit for each)
+	 */
+	mtk_m32(eth, MTK_RING_VLD | MTK_RING_MYIP_VLD,
+		MTK_RING_VLD | MTK_RING_MYIP_VLD, MTK_LRO_CTRL_DW2_CFG(reg_map, n));
+	f->armed = true;
+	f->last = jiffies;
+	f->sf_mark = eth->lro_super[n - 1];
+	eth->lro_armed++;
+	mtk_lro_wcomp(eth);
+}
+
+/* lro_lock held: the ring forgets its flow */
+static void __mtk_lro_flow_free(struct mtk_eth *eth, int n)
+{
+	struct mtk_lro_flow *f = &eth->lro_flow[n - 1];
+
+	__mtk_lro_flow_disarm(eth, n);
+	f->used = false;
+	f->auto_sel = false;
+}
+
+static void mtk_lro_flow_arm(struct mtk_eth *eth, int n)
+{
+	spin_lock_bh(&eth->lro_lock);
+	__mtk_lro_flow_arm(eth, n);
 	spin_unlock_bh(&eth->lro_lock);
 }
 
@@ -4597,63 +4708,58 @@ static void mtk_lro_flow_pause(struct mtk_eth *eth, int n, u32 seq,
 	spin_unlock_bh(&eth->lro_lock);
 }
 
-static void mtk_lro_flow_arm(struct mtk_eth *eth, int n)
-{
-	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
-	struct mtk_lro_flow *f = &eth->lro_flow[n - 1];
-	int i;
-
-	if (!f->used)
-		return;
-	spin_lock_bh(&eth->lro_lock);
-	if (f->armed)
-		goto out;
-	if (f->paused) {
-		f->paused = false;
-		eth->lro_paused--;
-	}
-
-	/* invalid while the flow is written; forced_port mode */
-	mtk_m32(eth, MTK_RING_VLD | MTK_RING_MYIP_VLD | MTK_RING_OP_MODE_MASK,
-		MTK_RING_FORCED_PORT_MODE, MTK_LRO_CTRL_DW2_CFG(reg_map, n));
-	for (i = 0; i < 4; i++) {
-		mtk_w32(eth, i ? 0 : ntohl(f->sip),
-			MTK_LRO_SIP_DW0_CFG(reg_map, n) + 4 * i);
-		mtk_w32(eth, i ? 0 : ntohl(f->dip),
-			MTK_LRO_DIP_DW0_CFG(reg_map, n) + 4 * i);
-	}
-	mtk_w32(eth, (ntohs(f->sport) << 16) | ntohs(f->dport),
-		MTK_LRO_STP_DTP_CFG(reg_map, n));
-	/* IPv4, no VLAN ID to compare */
-	mtk_w32(eth, MTK_LRO_FRCP_IPV4_EN, MTK_LRO_CTRL_DW0_CFG(reg_map, n));
-	mtk_m32(eth, MTK_LRO_RING_VLAN_MASK, 0, MTK_LRO_CTRL_DW1_CFG(reg_map, n));
-	/* the last write arms the ring: VLD validates the flow, MYIP_VLD the
-	 * destination address (RINGn_CTRL_DW2 has a valid bit for each)
-	 */
-	mtk_m32(eth, MTK_RING_VLD | MTK_RING_MYIP_VLD,
-		MTK_RING_VLD | MTK_RING_MYIP_VLD, MTK_LRO_CTRL_DW2_CFG(reg_map, n));
-	f->armed = true;
-	eth->lro_armed++;
-	mtk_lro_wcomp(eth);
-out:
-	spin_unlock_bh(&eth->lro_lock);
-}
-
+/* the ethtool rules of a port follow its hw-lro state; flows the driver
+ * chose follow lro-auto instead
+ */
 static void mtk_lro_flows_set(struct net_device *dev, bool on)
 {
 	struct mtk_mac *mac = netdev_priv(dev);
 	struct mtk_eth *eth = mac->hw;
 	int n;
 
+	spin_lock_bh(&eth->lro_lock);
 	for (n = 1; n <= MTK_HW_LRO_RING_NUM(eth); n++) {
-		if (!eth->lro_flow[n - 1].used ||
-		    eth->lro_flow[n - 1].mac != mac->id)
+		const struct mtk_lro_flow *f = &eth->lro_flow[n - 1];
+
+		if (!f->used || f->auto_sel || f->mac != mac->id)
 			continue;
 		if (on)
-			mtk_lro_flow_arm(eth, n);
+			__mtk_lro_flow_arm(eth, n);
 		else
-			mtk_lro_flow_disarm(eth, n);
+			__mtk_lro_flow_disarm(eth, n);
 	}
+	spin_unlock_bh(&eth->lro_lock);
+}
+
+/* forget the flows the driver chose: of one port (mac >= 0), or those to a
+ * local address that went away (dip), or all (mac < 0, dip 0)
+ */
+static void mtk_lro_auto_clear(struct mtk_eth *eth, int mac, __be32 dip)
+{
+	int n;
+
+	spin_lock_bh(&eth->lro_lock);
+	for (n = 1; n <= MTK_HW_LRO_RING_NUM(eth); n++) {
+		const struct mtk_lro_flow *f = &eth->lro_flow[n - 1];
+
+		if (!f->used || !f->auto_sel ||
+		    (mac >= 0 && f->mac != mac) || (dip && f->dip != dip))
+			continue;
+		__mtk_lro_flow_free(eth, n);
+	}
+	spin_unlock_bh(&eth->lro_lock);
+}
+
+static int mtk_lro_inetaddr_event(struct notifier_block *nb,
+				  unsigned long event, void *ptr)
+{
+	struct mtk_eth *eth = container_of(nb, struct mtk_eth, lro_inet_nb);
+	const struct in_ifaddr *ifa = ptr;
+
+	if (event == NETDEV_DOWN && ifa->ifa_local)
+		mtk_lro_auto_clear(eth, -1, ifa->ifa_local);
+
+	return NOTIFY_DONE;
 }
 
 static int mtk_lro_flow_add(struct net_device *dev,
@@ -4683,18 +4789,23 @@ static int mtk_lro_flow_add(struct net_device *dev,
 	}
 
 	f = &eth->lro_flow[n - 1];
-	if (f->used && f->mac != mac->id)
+	spin_lock_bh(&eth->lro_lock);
+	/* a rule takes the ring from a flow the driver chose */
+	if (f->used && f->mac != mac->id && !f->auto_sel) {
+		spin_unlock_bh(&eth->lro_lock);
 		return -EBUSY;
-
-	mtk_lro_flow_disarm(eth, n);
+	}
+	__mtk_lro_flow_disarm(eth, n);
 	f->sip = s->ip4src;
 	f->dip = s->ip4dst;
 	f->sport = s->psrc;
 	f->dport = s->pdst;
 	f->mac = mac->id;
 	f->used = true;
+	f->auto_sel = false;
 	if (mtk_hwlro_active(dev))
-		mtk_lro_flow_arm(eth, n);
+		__mtk_lro_flow_arm(eth, n);
+	spin_unlock_bh(&eth->lro_lock);
 
 	return 0;
 }
@@ -4705,17 +4816,148 @@ static int mtk_lro_flow_del(struct net_device *dev,
 	struct mtk_mac *mac = netdev_priv(dev);
 	struct mtk_eth *eth = mac->hw;
 	struct mtk_lro_flow *f;
+	int err = 0;
 
 	if (fsp->location >= MTK_HW_LRO_RING_NUM(eth))
 		return -EINVAL;
 	f = &eth->lro_flow[fsp->location];
+	spin_lock_bh(&eth->lro_lock);
 	if (!f->used || f->mac != mac->id)
-		return -ENOENT;
+		err = -ENOENT;
+	else
+		__mtk_lro_flow_free(eth, fsp->location + 1);
+	spin_unlock_bh(&eth->lro_lock);
 
-	mtk_lro_flow_disarm(eth, fsp->location + 1);
-	f->used = false;
+	return err;
+}
 
-	return 0;
+/* lro-auto: normal ring ring_no (0..3) of port mac saw a bulk flow, skb is
+ * its last frame. If it is a local TCP flow the engine can merge, give it
+ * an LRO ring: the one on this ring's interrupt line (4 + ring_no, so the
+ * flow keeps its CPU) if free, else a free one, else one the driver chose
+ * that took no superframe since the previous candidate. Rings of ethtool
+ * rules and busy rings are never taken.
+ */
+static void mtk_lro_candidate(struct mtk_eth *eth, struct mtk_mac *mac,
+			      int ring_no, struct sk_buff *skb)
+{
+	const struct tcphdr *th;
+	const struct iphdr *iph;
+	struct mtk_lro_flow *f;
+	int i, n = 0, pref;
+
+	if (skb->protocol != htons(ETH_P_IP) ||
+	    !pskb_may_pull(skb, sizeof(*iph)))
+		return;
+	iph = (const struct iphdr *)skb->data;
+	if (iph->ihl < 5 || iph->protocol != IPPROTO_TCP ||
+	    ip_is_fragment(iph) ||
+	    !pskb_may_pull(skb, iph->ihl * 4 + sizeof(*th)))
+		return;
+	iph = (const struct iphdr *)skb->data;
+	th = (const struct tcphdr *)(skb->data + iph->ihl * 4);
+	if (th->syn || th->fin || th->rst)
+		return;
+	/* a run of pure ACKs (the return direction of a bulk send) has
+	 * nothing to merge
+	 */
+	if (ntohs(iph->tot_len) <= iph->ihl * 4 + th->doff * 4)
+		return;
+	/* the engine does not merge ECN-capable segments */
+	if (INET_ECN_is_capable(iph->tos)) {
+		eth->lro_auto_skip++;
+		return;
+	}
+	for (i = 0; i < MTK_HW_LRO_RING_NUM(eth); i++) {
+		f = &eth->lro_flow[i];
+		if (f->used && f->sip == iph->saddr && f->dip == iph->daddr &&
+		    f->sport == th->source && f->dport == th->dest)
+			return;		/* on a ring already, or paused */
+	}
+	/* local, established: the same check as an ethtool rule */
+	if (mtk_lro_flow_check(skb->dev, iph->saddr, iph->daddr, th->source,
+			       th->dest)) {
+		eth->lro_auto_skip++;
+		return;
+	}
+
+	pref = ring_no >= 0 && ring_no < MTK_HW_LRO_RING_NUM(eth) ?
+	       ring_no + 1 : 1;
+	spin_lock_bh(&eth->lro_lock);
+	for (i = 0; i < MTK_HW_LRO_RING_NUM(eth); i++) {
+		f = &eth->lro_flow[i];
+		if (f->used && f->sip == iph->saddr && f->dip == iph->daddr &&
+		    f->sport == th->source && f->dport == th->dest)
+			goto out;	/* another CPU was faster */
+	}
+	if (!eth->lro_flow[pref - 1].used)
+		n = pref;
+	for (i = 1; !n && i <= MTK_HW_LRO_RING_NUM(eth); i++)
+		if (!eth->lro_flow[i - 1].used)
+			n = i;
+	/* every ring in use: of the rings the driver chose, one that took no
+	 * superframe since the previous candidate event (idle), the one with
+	 * the oldest superframe; each such event marks the counts anew
+	 */
+	if (!n) {
+		int v = 0;
+
+		for (i = 1; i <= MTK_HW_LRO_RING_NUM(eth); i++) {
+			f = &eth->lro_flow[i - 1];
+			if (!f->auto_sel)
+				continue;
+			if (f->sf_mark == eth->lro_super[i - 1] &&
+			    (!v || time_before(f->last,
+					       eth->lro_flow[v - 1].last)))
+				v = i;
+			f->sf_mark = eth->lro_super[i - 1];
+		}
+		if (!v) {
+			eth->lro_auto_full++;
+			goto out;
+		}
+		n = v;
+		__mtk_lro_flow_free(eth, n);
+	}
+	f = &eth->lro_flow[n - 1];
+	f->sip = iph->saddr;
+	f->dip = iph->daddr;
+	f->sport = th->source;
+	f->dport = th->dest;
+	f->mac = mac->id;
+	f->used = true;
+	f->auto_sel = true;
+	__mtk_lro_flow_arm(eth, n);
+	eth->lro_auto_add++;
+out:
+	spin_unlock_bh(&eth->lro_lock);
+}
+
+/* lro-auto: a flow the driver chose leaves its ring at its end (FIN or RST
+ * in a frame of the ring, or SYN: the tuple was reused)
+ */
+static void mtk_lro_auto_end(struct mtk_eth *eth, int idx,
+			     struct sk_buff *skb)
+{
+	const struct tcphdr *th;
+	const struct iphdr *iph;
+
+	if (idx < 0 || idx >= 4 || !eth->lro_flow[idx].auto_sel ||
+	    skb->protocol != htons(ETH_P_IP) ||
+	    !pskb_may_pull(skb, sizeof(*iph)))
+		return;
+	iph = (const struct iphdr *)skb->data;
+	if (iph->ihl < 5 || iph->protocol != IPPROTO_TCP ||
+	    !pskb_may_pull(skb, iph->ihl * 4 + sizeof(*th)))
+		return;
+	th = (const struct tcphdr *)(skb->data +
+				     ((const struct iphdr *)skb->data)->ihl * 4);
+	if (!th->fin && !th->rst && !th->syn)
+		return;
+	spin_lock_bh(&eth->lro_lock);
+	if (eth->lro_flow[idx].auto_sel)
+		__mtk_lro_flow_free(eth, idx + 1);
+	spin_unlock_bh(&eth->lro_lock);
 }
 
 /* After eth_type_trans() on LRO ring idx (0..3): the IPv4 header the engine
@@ -4785,6 +5027,7 @@ static void mtk_lro_superframe(struct mtk_eth *eth, int idx,
 		return;
 	eth->lro_super[idx]++;
 	eth->lro_segs[idx] += agg;
+	eth->lro_flow[idx].last = jiffies;
 
 	if (agg < 2 || skb->protocol != htons(ETH_P_IP) ||
 	    !pskb_may_pull(skb, sizeof(*iph)))
@@ -4825,13 +5068,18 @@ static void mtk_lro_split_check(struct mtk_eth *eth, struct sk_buff *skb)
 	th = (const struct tcphdr *)(skb->data + iph->ihl * 4);
 
 	for (i = 0; i < 4; i++) {
-		const struct mtk_lro_flow *f = &eth->lro_flow[i];
+		struct mtk_lro_flow *f = &eth->lro_flow[i];
 
 		if ((!f->armed && !f->paused) || f->sip != iph->saddr ||
 		    f->dip != iph->daddr || f->sport != th->source ||
 		    f->dport != th->dest)
 			continue;
-		if (f->armed) {
+		if (f->auto_sel && (th->fin || th->rst || th->syn)) {
+			spin_lock_bh(&eth->lro_lock);
+			if (f->auto_sel)
+				__mtk_lro_flow_free(eth, i + 1);
+			spin_unlock_bh(&eth->lro_lock);
+		} else if (f->armed) {
 			eth->lro_split++;
 		} else if (!f->hold_set) {
 			mtk_lro_flow_arm(eth, i + 1);
@@ -4919,9 +5167,11 @@ static int __mtk_hwlro_get_ipaddr_idx(struct net_device *dev, u32 ip4dst)
 }
 
 #define MTK_PRIV_FLAG_HWLRO	BIT(0)
+#define MTK_PRIV_FLAG_LRO_AUTO	BIT(1)
 
 static const char mtk_priv_flags_strings[][ETH_GSTRING_LEN] = {
 	"hw-lro",
+	"lro-auto",
 };
 
 /* Whether this mac's programmed LRO destination rules should be live in
@@ -7260,19 +7510,34 @@ static u32 mtk_get_priv_flags(struct net_device *dev)
 {
 	struct mtk_mac *mac = netdev_priv(dev);
 
-	return mac->hwlro_force ? MTK_PRIV_FLAG_HWLRO : 0;
+	return (mac->hwlro_force ? MTK_PRIV_FLAG_HWLRO : 0) |
+	       (mac->lro_auto ? MTK_PRIV_FLAG_LRO_AUTO : 0);
 }
 
 static int mtk_set_priv_flags(struct net_device *dev, u32 flags)
 {
 	struct mtk_mac *mac = netdev_priv(dev);
 	bool on = !!(flags & MTK_PRIV_FLAG_HWLRO);
+	bool aut = !!(flags & MTK_PRIV_FLAG_LRO_AUTO);
 
-	if (flags & ~MTK_PRIV_FLAG_HWLRO)
+	if (flags & ~(MTK_PRIV_FLAG_HWLRO | MTK_PRIV_FLAG_LRO_AUTO))
 		return -EOPNOTSUPP;
 
-	if (on && !mac->hw->hwlro)
+	if ((on || aut) && !mac->hw->hwlro)
 		return -EOPNOTSUPP;
+
+	/* lro-auto: the driver picks this port's local bulk TCP flows */
+	if (aut && !mtk_is_netsys_v3_or_greater(mac->hw))
+		return -EOPNOTSUPP;
+	if (aut != mac->lro_auto) {
+		mac->lro_auto = aut;
+		if (aut) {
+			mac->hw->lro_auto++;
+		} else {
+			mac->hw->lro_auto--;
+			mtk_lro_auto_clear(mac->hw, mac->id, 0);
+		}
+	}
 
 	if (on == mac->hwlro_force)
 		return 0;
@@ -8260,6 +8525,11 @@ static int mtk_probe(struct platform_device *pdev)
 	debug_proc_init(eth);
 	eth->rx_buf_len = MTK_MAX_RX_LENGTH;
 
+	if (eth->hwlro && mtk_is_netsys_v3_or_greater(eth)) {
+		eth->lro_inet_nb.notifier_call = mtk_lro_inetaddr_event;
+		register_inetaddr_notifier(&eth->lro_inet_nb);
+	}
+
 	platform_set_drvdata(pdev, eth);
 	schedule_delayed_work(&eth->reset.monitor_work,
 			      MTK_DMA_MONITOR_TIMEOUT);
@@ -8299,6 +8569,9 @@ static void mtk_remove(struct platform_device *pdev)
 	struct mtk_eth *eth = platform_get_drvdata(pdev);
 	struct mtk_mac *mac;
 	int i;
+
+	if (eth->lro_inet_nb.notifier_call)
+		unregister_inetaddr_notifier(&eth->lro_inet_nb);
 
 	/* stop all devices to make sure that dma is properly shut down */
 	for (i = 0; i < MTK_MAX_DEVS; i++) {
