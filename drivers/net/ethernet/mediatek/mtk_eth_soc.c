@@ -6792,19 +6792,85 @@ static u32 mtk_pse_oq_mask(struct mtk_eth *eth, int half)
 	return half ? mask << 16 : mask;
 }
 
+/* The receive DMA is not hung if a ring's software index moved since the
+ * previous check, or a ring holds descriptors the hardware has written and
+ * the driver not yet taken (its DMA index is past the next one to take):
+ * frames are delivered, a reset would not help. The index check reads only
+ * memory, so under traffic this costs no register access; the DMA indexes
+ * are read only when no ring moved. calc_idx and the index registers stay
+ * valid while the rings are freed.
+ */
+static bool mtk_rx_dma_progress(struct mtk_eth *eth)
+{
+	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+	bool moved = false;
+	int i;
+
+	for (i = 0; i < MTK_MAX_RX_RING_NUM; i++) {
+		struct mtk_rx_ring *ring = &eth->rx_ring[i];
+		u16 idx;
+
+		if (!ring->dma_size)
+			continue;
+		idx = READ_ONCE(ring->calc_idx);
+		if (idx != eth->reset.rx_idx[i]) {
+			eth->reset.rx_idx[i] = idx;
+			moved = true;
+		}
+	}
+	if (moved)
+		return true;
+
+	for (i = 0; i < MTK_MAX_RX_RING_NUM; i++) {
+		struct mtk_rx_ring *ring = &eth->rx_ring[i];
+		u32 drx;
+
+		if (!ring->dma_size || !ring->crx_idx_reg)
+			continue;
+		drx = mtk_r32(eth, ring->crx_idx_reg +
+			      reg_map->pdma.pdrx_ptr - reg_map->pdma.pcrx_ptr);
+		if (drx != NEXT_DESP_IDX(eth->reset.rx_idx[i], ring->dma_size))
+			return true;
+	}
+
+	return false;
+}
+
+/* The QDMA transmit side is not hung if TX completion moved since the
+ * previous check or nothing waits for it (an empty ring has
+ * ring_size - 2 free descriptors). Reads only memory.
+ */
+static bool mtk_tx_dma_progress(struct mtk_eth *eth)
+{
+	struct mtk_tx_ring *ring = &eth->tx_ring;
+	u32 ptr = READ_ONCE(ring->last_free_ptr);
+	bool moved = ptr != eth->reset.tx_free_ptr;
+
+	eth->reset.tx_free_ptr = ptr;
+
+	return moved || atomic_read(&ring->free_count) >= ring->dma_size - 2;
+}
+
+/* A DMA counts as hung only when it makes no progress while work waits for
+ * it, three checks (seconds) in a row. A busy frame engine is not hung: the
+ * receive check used to take a snapshot (frames queued for the CPU, CDM1
+ * busy, ADMA_RX_DBG0 clear), which holds under any sustained receive load.
+ */
 static bool mtk_hw_check_dma_hang(struct mtk_eth *eth)
 {
 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
 	bool gmac1_tx, gmac2_tx, gmac3_tx = false, gdm1_tx, gdm2_tx, gdm3_tx = false;
-	bool oq_hang, cdm1_busy, adma_busy;
-	bool wtx_busy, cdm_full, oq_free;
+	bool wtx_busy, cdm_full, oq_free, rx_ok, tx_ok;
 	u32 wdidx, val, gdm1_fc, gdm2_fc, gdm3_fc;
-
 	bool qfsm_hang, qfwd_hang;
 	bool ret = false;
 
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628))
 		return false;
+
+	/* both before any early exit, so every check updates the progress */
+	rx_ok = mtk_rx_dma_progress(eth);
+	tx_ok = mtk_tx_dma_progress(eth);
 
 	/* WDMA sanity checks */
 	wdidx = mtk_r32(eth, reg_map->wdma_base[0] + 0xc);
@@ -6822,48 +6888,52 @@ static bool mtk_hw_check_dma_hang(struct mtk_eth *eth)
 	if (wdidx == eth->reset.wdidx && wtx_busy && cdm_full && oq_free) {
 		if (++eth->reset.wdma_hang_count > 2) {
 			eth->reset.wdma_hang_count = 0;
+			eth->reset.hang_branch = "WDMA";
 			ret = true;
 		}
 		goto out;
 	}
 
-	/* QDMA sanity checks */
-	qfsm_hang = !!mtk_r32(eth, reg_map->qdma.qtx_cfg + 0x234);
-	qfwd_hang = !mtk_r32(eth, reg_map->qdma.qtx_cfg + 0x308);
+	/* QDMA sanity checks, only while TX completion is stuck with work */
+	if (!tx_ok) {
+		qfsm_hang = !!(mtk_r32(eth, reg_map->qdma.qtx_cfg + 0x234) &
+			       GENMASK(11, 8));
+		qfwd_hang = !mtk_r32(eth, reg_map->qdma.qtx_cfg + 0x308);
 
-	gdm1_tx = FIELD_GET(GENMASK(31, 16), mtk_r32(eth, MTK_FE_GDM1_FSM)) > 0;
-	gdm2_tx = FIELD_GET(GENMASK(31, 16), mtk_r32(eth, MTK_FE_GDM2_FSM)) > 0;
-	gmac1_tx = FIELD_GET(GENMASK(31, 24), mtk_r32(eth, MTK_MAC_FSM(0))) != 1;
-	gmac2_tx = FIELD_GET(GENMASK(31, 24), mtk_r32(eth, MTK_MAC_FSM(1))) != 1;
-	gdm1_fc = mtk_r32(eth, reg_map->gdm1_cnt + MTK_GDM_RX_FC_OFFSET(eth, 0));
-	gdm2_fc = mtk_r32(eth, reg_map->gdm1_cnt + MTK_GDM_RX_FC_OFFSET(eth, 1));
+		gdm1_tx = FIELD_GET(GENMASK(31, 16), mtk_r32(eth, MTK_FE_GDM1_FSM)) > 0;
+		gdm2_tx = FIELD_GET(GENMASK(31, 16), mtk_r32(eth, MTK_FE_GDM2_FSM)) > 0;
+		gmac1_tx = FIELD_GET(GENMASK(31, 24), mtk_r32(eth, MTK_MAC_FSM(0))) != 1;
+		gmac2_tx = FIELD_GET(GENMASK(31, 24), mtk_r32(eth, MTK_MAC_FSM(1))) != 1;
+		gdm1_fc = mtk_r32(eth, reg_map->gdm1_cnt + MTK_GDM_RX_FC_OFFSET(eth, 0));
+		gdm2_fc = mtk_r32(eth, reg_map->gdm1_cnt + MTK_GDM_RX_FC_OFFSET(eth, 1));
 
-	if (mtk_is_netsys_v3_or_greater(eth)) {
-		gdm3_tx = FIELD_GET(GENMASK(31, 16), mtk_r32(eth, MTK_FE_GDM3_FSM)) > 0;
-		gmac3_tx = FIELD_GET(GENMASK(31, 24), mtk_r32(eth, MTK_MAC_FSM(2))) != 1;
-		gdm3_fc = mtk_r32(eth, reg_map->gdm1_cnt + MTK_GDM_RX_FC_OFFSET(eth, 2));
-	}
-
-	if (qfsm_hang && qfwd_hang &&
-	    ((gdm1_tx && gmac1_tx && gdm1_fc < 1) ||
-	     (gdm2_tx && gmac2_tx && gdm2_fc < 1) ||
-	     (mtk_is_netsys_v3_or_greater(eth) && gdm3_tx && gmac3_tx && gdm3_fc < 1))) {
-		if (++eth->reset.qdma_hang_count > 2) {
-			eth->reset.qdma_hang_count = 0;
-			ret = true;
+		if (mtk_is_netsys_v3_or_greater(eth)) {
+			gdm3_tx = FIELD_GET(GENMASK(31, 16), mtk_r32(eth, MTK_FE_GDM3_FSM)) > 0;
+			gmac3_tx = FIELD_GET(GENMASK(31, 24), mtk_r32(eth, MTK_MAC_FSM(2))) != 1;
+			gdm3_fc = mtk_r32(eth, reg_map->gdm1_cnt + MTK_GDM_RX_FC_OFFSET(eth, 2));
 		}
-		goto out;
+
+		if (qfsm_hang && qfwd_hang &&
+		    ((gdm1_tx && gmac1_tx && gdm1_fc < 1) ||
+		     (gdm2_tx && gmac2_tx && gdm2_fc < 1) ||
+		     (mtk_is_netsys_v3_or_greater(eth) && gdm3_tx && gmac3_tx && gdm3_fc < 1))) {
+			if (++eth->reset.qdma_hang_count > 2) {
+				eth->reset.qdma_hang_count = 0;
+				eth->reset.hang_branch = "QDMA";
+				ret = true;
+			}
+			goto out;
+		}
 	}
 
-	/* ADMA sanity checks */
-	oq_hang = !!(mtk_r32(eth, reg_map->pse_oq_sta) & mtk_pse_oq_mask(eth, 0));
-	cdm1_busy = !!(mtk_r32(eth, MTK_FE_CDM1_FSM) & GENMASK(31, 16));
-	adma_busy = !(mtk_r32(eth, reg_map->pdma.adma_rx_dbg0) & GENMASK(4, 0)) &&
-		    !(mtk_r32(eth, reg_map->pdma.adma_rx_dbg0) & BIT(6));
-
-	if (oq_hang && cdm1_busy && adma_busy) {
+	/* ADMA: no RX ring moved or holds delivered descriptors while frames
+	 * for the CPU wait in the PSE output queue
+	 */
+	if (!rx_ok &&
+	    (mtk_r32(eth, reg_map->pse_oq_sta) & mtk_pse_oq_mask(eth, 0))) {
 		if (++eth->reset.adma_hang_count > 2) {
 			eth->reset.adma_hang_count = 0;
+			eth->reset.hang_branch = "ADMA";
 			ret = true;
 		}
 		goto out;
@@ -6951,7 +7021,8 @@ static void mtk_hw_reset_monitor_work(struct work_struct *work)
 			schedule_work(&eth->pending_work);
 		else
 			dev_err_ratelimited(eth->dev,
-					    "DMA hang detected, automatic recovery is disabled (echo 2 > /sys/kernel/debug/mtketh/reset to enable)\n");
+					    "%s hang detected, automatic recovery is disabled (echo 2 > /sys/kernel/debug/mtketh/reset to enable)\n",
+					    eth->reset.hang_branch);
 	}
 
 out:
