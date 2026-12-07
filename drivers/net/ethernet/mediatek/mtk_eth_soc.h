@@ -1725,11 +1725,20 @@ struct mtk_eth {
 		__be16		sport, dport;	/* peer, local */
 		int		mac;
 		bool		used, armed;
+		/* paused after a dropped frame until the sequence
+		 * number hold (if hold_set) comes in on a normal ring
+		 */
+		bool		paused, hold_set;
+		u32		hold;
 	}				lro_flow[4];
+	spinlock_t			lro_lock;	/* ring arm state */
 	int				lro_armed;
+	int				lro_paused;
 	u64				lro_super[4];	/* superframes per ring */
 	u64				lro_segs[4];	/* segments in them */
 	u64				lro_split;	/* armed flow on a normal ring */
+	u64				lro_fixed[4];	/* IPv4 length repaired */
+	u64				lro_dropped[4];	/* bad header, dropped */
 
 	/* the FE drop counters clear on read: running totals */
 	spinlock_t			fe_drop_lock;

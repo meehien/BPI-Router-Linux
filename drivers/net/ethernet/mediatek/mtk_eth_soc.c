@@ -47,6 +47,8 @@ static void mtk_lro_flow_arm(struct mtk_eth *eth, int n);
 static void mtk_lro_superframe(struct mtk_eth *eth, int idx,
 			       struct sk_buff *skb, u32 rxd6);
 static void mtk_lro_split_check(struct mtk_eth *eth, struct sk_buff *skb);
+static bool mtk_lro_hdr_check(struct mtk_eth *eth, int idx,
+			      struct sk_buff *skb, u32 rxd6);
 
 static int mtk_msg_level = -1;
 module_param_named(msg_level, mtk_msg_level, int, 0);
@@ -2878,11 +2880,20 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
 			mtk_ppe_check_skb(eth->ppe[ppe_idx], skb, hash);
 
 		if (mtk_is_netsys_v3_or_greater(eth) && eth->hwlro) {
-			if (IS_HW_LRO_RING(eth, ring->ring_no))
+			if (IS_HW_LRO_RING(eth, ring->ring_no)) {
+				int lro = ring->ring_no - 4;
+
+				if (unlikely(!mtk_lro_hdr_check(eth, lro, skb,
+								trxd.rxd6))) {
+					netdev->stats.rx_dropped++;
+					dev_kfree_skb_any(skb);
+					goto skip_rx;
+				}
 				mtk_lro_superframe(eth, ring->ring_no - 4, skb,
 						   trxd.rxd6);
-			else if (unlikely(eth->lro_armed))
+			} else if (unlikely(eth->lro_armed || eth->lro_paused)) {
 				mtk_lro_split_check(eth, skb);
+			}
 		}
 
 		if (eth->hwlro && mtk_hwlro_stats_ebl &&
@@ -4269,12 +4280,13 @@ static void mtk_rx_clean(struct mtk_eth *eth, struct mtk_rx_ring *ring, bool in_
 /* NETSYS v3: with PKT_WCOMP set, an armed forced_port LRO ring stalls the
  * ADMA receive side within seconds (ADMA_GLO_CFG RX busy, the LRO ring's
  * CPU index stops); with it clear, more than 100 GiB went through the
- * same flows. Keep it clear while a flow is armed, set it again after.
+ * same flows. Keep it clear while a flow is armed (or paused), set it
+ * again after. Called with lro_lock held or the rings stopped.
  */
 static void mtk_lro_wcomp(struct mtk_eth *eth)
 {
 	mtk_m32(eth, MTK_ADMA_PKT_WCOMP,
-		eth->lro_armed ? 0 : MTK_ADMA_PKT_WCOMP,
+		eth->lro_armed || eth->lro_paused ? 0 : MTK_ADMA_PKT_WCOMP,
 		eth->soc->reg_map->pdma.glo_cfg);
 }
 
@@ -4393,10 +4405,13 @@ static int mtk_hwlro_rx_init(struct mtk_eth *eth)
 
 	/* the rings were reset: arm the stored flows again where LRO is on */
 	if (mtk_is_netsys_v3_or_greater(eth)) {
+		eth->lro_armed = 0;
+		eth->lro_paused = 0;
 		for (i = 1; i <= MTK_HW_LRO_RING_NUM(eth); i++) {
 			const struct mtk_lro_flow *f = &eth->lro_flow[i - 1];
 
 			eth->lro_flow[i - 1].armed = false;
+			eth->lro_flow[i - 1].paused = false;
 			if (f->used && eth->netdev[f->mac] &&
 			    mtk_hwlro_active(eth->netdev[f->mac]))
 				mtk_lro_flow_arm(eth, i);
@@ -4437,9 +4452,12 @@ static void mtk_hwlro_rx_uninit(struct mtk_eth *eth)
 	/* invalidate lro rings */
 	for (i = 1; i <= MTK_HW_LRO_RING_NUM(eth); i++)
 		mtk_w32(eth, 0, MTK_LRO_CTRL_DW2_CFG(reg_map, i));
-	for (i = 0; i < ARRAY_SIZE(eth->lro_flow); i++)
+	for (i = 0; i < ARRAY_SIZE(eth->lro_flow); i++) {
 		eth->lro_flow[i].armed = false;
+		eth->lro_flow[i].paused = false;
+	}
 	eth->lro_armed = 0;
+	eth->lro_paused = 0;
 	if (mtk_is_netsys_v3_or_greater(eth))
 		mtk_lro_wcomp(eth);
 
@@ -4520,25 +4538,60 @@ static int mtk_lro_flow_check(struct net_device *dev, __be32 sip, __be32 dip,
 	return ret;
 }
 
-/* ring n = 1..4 (hardware RX ring 3 + n) */
-static void mtk_lro_flow_disarm(struct mtk_eth *eth, int n)
+/* ring n = 1..4 (hardware RX ring 3 + n): take the flow off the ring and
+ * flush what the ring holds (request 1, then 0); lro_lock held
+ */
+static void mtk_lro_ring_stop(struct mtk_eth *eth, int n)
 {
 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
-	struct mtk_lro_flow *f = &eth->lro_flow[n - 1];
-
-	if (!f->armed)
-		return;
 
 	mtk_m32(eth, MTK_RING_VLD | MTK_RING_MYIP_VLD, 0,
 		MTK_LRO_CTRL_DW2_CFG(reg_map, n));
-	/* flush what the ring holds: request 1, then 0 */
 	mtk_m32(eth, MTK_LRO_RING_RELINQUISH_V3(n),
 		MTK_LRO_RING_RELINQUISH_V3(n), MTK_PDMA_LRO_CTRL_DW0(reg_map));
 	mtk_m32(eth, MTK_LRO_RING_RELINQUISH_V3(n), 0,
 		MTK_PDMA_LRO_CTRL_DW0(reg_map));
-	f->armed = false;
-	eth->lro_armed--;
+}
+
+static void mtk_lro_flow_disarm(struct mtk_eth *eth, int n)
+{
+	struct mtk_lro_flow *f = &eth->lro_flow[n - 1];
+
+	spin_lock_bh(&eth->lro_lock);
+	if (f->paused) {
+		f->paused = false;
+		eth->lro_paused--;
+	}
+	if (f->armed) {
+		mtk_lro_ring_stop(eth, n);
+		f->armed = false;
+		eth->lro_armed--;
+	}
 	mtk_lro_wcomp(eth);
+	spin_unlock_bh(&eth->lro_lock);
+}
+
+/* A frame of ring n had a header the stack cannot take (see
+ * mtk_lro_hdr_check): take the flow off the ring until TCP sends that data
+ * again, so the retransmission comes in on a normal ring with the sender's
+ * own header instead of meeting the engine again.
+ */
+static void mtk_lro_flow_pause(struct mtk_eth *eth, int n, u32 seq,
+			       bool seq_set)
+{
+	struct mtk_lro_flow *f = &eth->lro_flow[n - 1];
+
+	spin_lock_bh(&eth->lro_lock);
+	if (f->armed) {
+		mtk_lro_ring_stop(eth, n);
+		f->armed = false;
+		eth->lro_armed--;
+		f->paused = true;
+		eth->lro_paused++;
+		f->hold = seq;
+		f->hold_set = seq_set;
+	}
+	spin_unlock_bh(&eth->lro_lock);
 }
 
 static void mtk_lro_flow_arm(struct mtk_eth *eth, int n)
@@ -4547,8 +4600,15 @@ static void mtk_lro_flow_arm(struct mtk_eth *eth, int n)
 	struct mtk_lro_flow *f = &eth->lro_flow[n - 1];
 	int i;
 
-	if (!f->used || f->armed)
+	if (!f->used)
 		return;
+	spin_lock_bh(&eth->lro_lock);
+	if (f->armed)
+		goto out;
+	if (f->paused) {
+		f->paused = false;
+		eth->lro_paused--;
+	}
 
 	/* invalid while the flow is written; forced_port mode */
 	mtk_m32(eth, MTK_RING_VLD | MTK_RING_MYIP_VLD | MTK_RING_OP_MODE_MASK,
@@ -4572,6 +4632,8 @@ static void mtk_lro_flow_arm(struct mtk_eth *eth, int n)
 	f->armed = true;
 	eth->lro_armed++;
 	mtk_lro_wcomp(eth);
+out:
+	spin_unlock_bh(&eth->lro_lock);
 }
 
 static void mtk_lro_flows_set(struct net_device *dev, bool on)
@@ -4653,6 +4715,58 @@ static int mtk_lro_flow_del(struct net_device *dev,
 	return 0;
 }
 
+/* After eth_type_trans() on LRO ring idx (0..3): the IPv4 header the engine
+ * wrote. Two faults of MT7988A seen with the PSH check off, data and DMA
+ * length right in both:
+ * - a segment with 4 bytes of TCP payload is merged but its length is not
+ *   counted: tot_len is 4 short. Repaired here (length and IP checksum).
+ * - a frame that continues an aggregate the engine has already closed (in
+ *   order after a flush, or TCP's retransmission of such a 4-byte segment):
+ *   tot_len and checksum belong to the closed aggregate, and on a single
+ *   segment the TCP checksum and timestamps are the engine's, not the
+ *   sender's. Not repairable: dropped, and the ring paused until TCP sends
+ *   it again (mtk_lro_flow_pause).
+ * Returns false for a frame to drop.
+ */
+static bool mtk_lro_hdr_check(struct mtk_eth *eth, int idx,
+			      struct sk_buff *skb, u32 rxd6)
+{
+	u32 agg = FIELD_GET(RX_DMA_GET_AGG_CNT_V2, rxd6);
+	const struct tcphdr *th;
+	struct iphdr *iph;
+	unsigned int tot;
+
+	if (idx < 0 || idx >= 4 || skb->protocol != htons(ETH_P_IP) ||
+	    !pskb_may_pull(skb, sizeof(*iph)))
+		return true;
+	iph = (struct iphdr *)skb->data;
+	tot = ntohs(iph->tot_len);
+	if (likely(tot == skb->len) ||
+	    (tot < skb->len && skb->len + ETH_HLEN <= ETH_ZLEN))
+		return true;	/* right, or padding of a minimum-size frame */
+
+	if (tot + 4 == skb->len && agg >= 2 && iph->ihl >= 5 &&
+	    pskb_may_pull(skb, iph->ihl * 4)) {
+		iph = (struct iphdr *)skb->data;
+		iph->tot_len = htons(skb->len);
+		iph->check = 0;
+		iph->check = ip_fast_csum((const u8 *)iph, iph->ihl);
+		eth->lro_fixed[idx]++;
+		return true;
+	}
+
+	eth->lro_dropped[idx]++;
+	if (iph->ihl >= 5 && iph->protocol == IPPROTO_TCP &&
+	    pskb_may_pull(skb, iph->ihl * 4 + sizeof(*th))) {
+		th = (const struct tcphdr *)(skb->data +
+					     ((struct iphdr *)skb->data)->ihl * 4);
+		mtk_lro_flow_pause(eth, idx + 1, ntohl(th->seq), true);
+	} else {
+		mtk_lro_flow_pause(eth, idx + 1, 0, false);
+	}
+	return false;
+}
+
 /* After eth_type_trans() on an LRO ring: count the superframe and give it
  * the GSO fields, so that GRO and TCP count its segments
  */
@@ -4688,7 +4802,9 @@ static void mtk_lro_superframe(struct mtk_eth *eth, int idx,
 }
 
 /* A frame of an armed flow that arrived on a normal ring: the ring did not
- * take it. Counted for the test; only looked at while a flow is armed.
+ * take it. Counted for the test; only looked at while a flow is armed or
+ * paused. A paused flow goes back on its ring with the frame that carries
+ * the held sequence number (TCP's retransmission of the dropped data).
  */
 static void mtk_lro_split_check(struct mtk_eth *eth, struct sk_buff *skb)
 {
@@ -4708,11 +4824,27 @@ static void mtk_lro_split_check(struct mtk_eth *eth, struct sk_buff *skb)
 	for (i = 0; i < 4; i++) {
 		const struct mtk_lro_flow *f = &eth->lro_flow[i];
 
-		if (f->armed && f->sip == iph->saddr && f->dip == iph->daddr &&
-		    f->sport == th->source && f->dport == th->dest) {
+		if ((!f->armed && !f->paused) || f->sip != iph->saddr ||
+		    f->dip != iph->daddr || f->sport != th->source ||
+		    f->dport != th->dest)
+			continue;
+		if (f->armed) {
 			eth->lro_split++;
-			return;
+		} else if (!f->hold_set) {
+			mtk_lro_flow_arm(eth, i + 1);
+		} else {
+			u32 seq = ntohl(th->seq), end;
+
+			if (!pskb_may_pull(skb, iph->ihl * 4 + th->doff * 4))
+				return;
+			iph = (const struct iphdr *)skb->data;
+			th = (const struct tcphdr *)(skb->data + iph->ihl * 4);
+			end = seq + ntohs(iph->tot_len) - iph->ihl * 4 -
+			      th->doff * 4;
+			if (!before(f->hold, seq) && before(f->hold, end))
+				mtk_lro_flow_arm(eth, i + 1);
 		}
+		return;
 	}
 }
 
@@ -5543,7 +5675,8 @@ static int mtk_start_dma(struct mtk_eth *eth)
 			 * except while an LRO flow is armed (mtk_lro_wcomp).
 			 */
 			val |= MTK_ADMA_DEC_WCOMP |
-			       (eth->lro_armed ? 0 : MTK_ADMA_PKT_WCOMP);
+			       (eth->lro_armed || eth->lro_paused ?
+				0 : MTK_ADMA_PKT_WCOMP);
 		else
 			val |= MTK_RX_BT_32DWORDS | MTK_MULTI_EN;
 		mtk_w32(eth, val, reg_map->pdma.glo_cfg);
@@ -7798,6 +7931,7 @@ static int mtk_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&eth->stats_work, mtk_stats_work);
 	spin_lock_init(&eth->qdma_page_lock);
 	spin_lock_init(&eth->fe_drop_lock);
+	spin_lock_init(&eth->lro_lock);
 
 	eth->tx_dim.mode = DIM_CQ_PERIOD_MODE_START_FROM_EQE;
 	INIT_WORK(&eth->tx_dim.work, mtk_dim_tx);
