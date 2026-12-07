@@ -66,7 +66,8 @@ ieee80211_rx_eml_op_mode_notif(struct ieee80211_sub_if_data *sdata,
 	struct sta_info *sta;
 	int opt_len = 0;
 
-	if (!ieee80211_vif_is_mld(&sdata->vif))
+	if (!ieee80211_vif_is_mld(&sdata->vif) ||
+	    status->link_id == IEEE80211_LINK_UNSPECIFIED)
 		return;
 
 	/* eMLSR and eMLMR can't be enabled at the same time */
@@ -80,9 +81,6 @@ ieee80211_rx_eml_op_mode_notif(struct ieee80211_sub_if_data *sdata,
 
 	ift_ext_capa = cfg80211_get_iftype_ext_capa(local->hw.wiphy, type);
 	if (!ift_ext_capa)
-		return;
-
-	if (!status->link_valid)
 		return;
 
 	sta = sta_info_get_bss(sdata, mgmt->sa);
@@ -274,10 +272,10 @@ ieee80211_rx_uhr_link_reconfig_req(struct ieee80211_sub_if_data *sdata,
 			for_each_uhr_mode_change_tuple(chg->data + 1,
 						       chg->datalen - 1,
 						       tuple) {
-				u8 id = le16_get_bits(tuple->control,
-						      IEEE80211_UHR_MODE_CHANGE_CONTROL_MODE_ID);
-				bool enabled = le16_get_bits(tuple->control,
-							     IEEE80211_UHR_MODE_CHANGE_CONTROL_MODE_ENABLE);
+				u8 id = u8_get_bits(tuple->control,
+						    IEEE80211_UHR_MODE_CHANGE_CONTROL_MODE_ID);
+				bool enabled = u8_get_bits(tuple->control,
+							   IEEE80211_UHR_MODE_CHANGE_CONTROL_MODE_ENABLE);
 
 				/* only handle DBE (for now?) */
 				if (id != IEEE80211_UHR_MODE_CHANGE_MODE_ID_DBE)

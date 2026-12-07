@@ -2119,6 +2119,7 @@ static u8 rtw8851b_get_thermal(struct rtw89_dev *rtwdev, enum rtw89_rf_path rf_p
 static void rtw8851b_btc_set_rfe(struct rtw89_dev *rtwdev)
 {
 	struct rtw89_btc_module *md = &rtwdev->btc.mdinfo;
+	struct rtw89_btc_dm *dm = &rtwdev->btc.dm;
 
 	md->rfe_type = rtwdev->efuse.rfe_type;
 	md->kt_ver = rtwdev->hal.cv;
@@ -2126,6 +2127,8 @@ static void rtw8851b_btc_set_rfe(struct rtw89_dev *rtwdev)
 	md->bt0_sw_type = BTC_SWITCH_INTERNAL;
 	md->ant.isolation = 10;
 	md->kt_ver_adie = rtwdev->hal.acv;
+
+	memset(dm->ant_xmap, 0, sizeof(dm->ant_xmap));
 
 	if (md->rfe_type == 0)
 		return;
@@ -2145,6 +2148,8 @@ static void rtw8851b_btc_set_rfe(struct rtw89_dev *rtwdev)
 		md->bt0_pos = BTC_BT_BTG;
 		md->wa_type = 1;
 		md->ant.diversity = 0;
+		/* the only BT shares the BTG antenna with WL path A */
+		dm->ant_xmap[BTC_RF_S0][BTC_BT_1ST] = 1;
 	} else { /* ant.num == 2 */
 		md->ant.type = BTC_ANT_DEDICATED;
 		md->bt0_pos = BTC_BT_ALONE;
@@ -2505,6 +2510,7 @@ static const struct rtw89_chip_ops rtw8851b_chip_ops = {
 	.read_phycap		= rtw8851b_read_phycap,
 	.fem_setup		= NULL,
 	.data_setup		= NULL,
+	.cfg_hw_mlo		= NULL,
 	.rfe_gpio		= rtw8851b_rfe_gpio,
 	.rfk_hw_init		= NULL,
 	.rfk_init		= rtw8851b_rfk_init,
@@ -2612,6 +2618,7 @@ const struct rtw89_chip_info rtw8851b_chip_info = {
 	.wde_qempty_mgq_grpsel	= 4,
 	.rf_base_addr		= {0xe000},
 	.thermal_th		= {0x32, 0x35},
+	.dtp_thermal_th		= 0,
 	.pwr_on_seq		= NULL,
 	.pwr_off_seq		= NULL,
 	.bb_table		= &rtw89_8851b_phy_bb_table,
@@ -2642,6 +2649,7 @@ const struct rtw89_chip_info rtw8851b_chip_info = {
 	.support_sar_by_ant	= false,
 	.support_noise		= false,
 	.support_fw_cmd_ofld	= false,
+	.support_low_latency_lps = false,
 	.ul_tb_waveform_ctrl	= true,
 	.ul_tb_pwr_diff		= false,
 	.rx_freq_from_ie	= true,

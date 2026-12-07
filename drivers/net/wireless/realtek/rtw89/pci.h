@@ -1120,6 +1120,7 @@
 #define B_BE_MAX_TAG_NUM_MASK GENMASK(3, 0)
 
 #define RTW89_PCI_TXBD_NUM_MAX		256
+#define RTW89_PCI_TXBD_RECLAIM_TH	(RTW89_PCI_TXBD_NUM_MAX >> 1)
 #define RTW89_PCI_RXBD_NUM_MAX		256
 #define RTW89_PCI_TXWD_NUM_MAX		512
 #define RTW89_PCI_TXWD_PAGE_SIZE	128
@@ -1608,8 +1609,8 @@ struct rtw89_pci_rx_ring {
 	struct rtw89_pci_dma_ring bd_ring;
 	struct sk_buff *buf[RTW89_PCI_RXBD_NUM_MAX];
 	u32 buf_sz;
-	struct sk_buff *diliver_skb;
-	struct rtw89_rx_desc_info diliver_desc;
+	struct sk_buff *deliver_skb;
+	struct rtw89_rx_desc_info deliver_desc;
 	u32 target_rx_tag:13;
 };
 

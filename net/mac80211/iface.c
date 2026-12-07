@@ -614,8 +614,7 @@ static void ieee80211_do_stop(struct ieee80211_sub_if_data *sdata, bool going_do
 	case NL80211_IFTYPE_AP_VLAN:
 		list_del(&sdata->u.vlan.list);
 		RCU_INIT_POINTER(sdata->vif.bss_conf.chanctx_conf, NULL);
-		/* see comment in the default case below */
-		ieee80211_free_keys(sdata, true);
+		ieee80211_free_keys(sdata);
 		/* increased by AP value on ifup, so reset on ifdown */
 		sdata->crypto_tx_tailroom_needed_cnt = 0;
 		/* no need to tell driver */
@@ -632,8 +631,9 @@ static void ieee80211_do_stop(struct ieee80211_sub_if_data *sdata, bool going_do
 				hw_reconf_flags |= IEEE80211_CONF_CHANGE_MONITOR;
 			}
 
-			ieee80211_adjust_monitor_flags(sdata, -1);
 		}
+
+		ieee80211_adjust_monitor_flags(sdata, -1);
 		break;
 	case NL80211_IFTYPE_NAN:
 		/* Check if any open NAN_DATA interfaces */
@@ -661,7 +661,7 @@ static void ieee80211_do_stop(struct ieee80211_sub_if_data *sdata, bool going_do
 		 * Free the remaining keys that might be associated with the
 		 * NAN interface, e.g., IGTK and BIGTK used for Tx.
 		 */
-		ieee80211_free_keys(sdata, true);
+		ieee80211_free_keys(sdata);
 		break;
 	case NL80211_IFTYPE_NAN_DATA:
 		RCU_INIT_POINTER(sdata->u.nan_data.nmi, NULL);
@@ -673,13 +673,8 @@ static void ieee80211_do_stop(struct ieee80211_sub_if_data *sdata, bool going_do
 		 * Free the remaining keys, if there are any
 		 * (which can happen in AP mode if userspace sets
 		 * keys before the interface is operating)
-		 *
-		 * Force the key freeing to always synchronize_net()
-		 * to wait for the RX path in case it is using this
-		 * interface enqueuing frames at this very time on
-		 * another CPU.
 		 */
-		ieee80211_free_keys(sdata, true);
+		ieee80211_free_keys(sdata);
 		skb_queue_purge(&sdata->skb_queue);
 		skb_queue_purge(&sdata->status_queue);
 	}
@@ -905,7 +900,7 @@ static void ieee80211_teardown_sdata(struct ieee80211_sub_if_data *sdata)
 		wiphy_work_cancel(sdata->local->hw.wiphy, &sdata->work);
 
 	/* free extra data */
-	ieee80211_free_keys(sdata, false);
+	ieee80211_free_keys(sdata);
 
 	ieee80211_debugfs_remove_netdev(sdata);
 
@@ -926,32 +921,30 @@ static void ieee80211_teardown_sdata(struct ieee80211_sub_if_data *sdata)
 	}
 }
 
-/*
- * The netdev can be unregistered without mac80211 doing it, e.g. by the netdev
- * core when cfg80211 couldn't move it out of a network namespace that's being
- * destroyed. Drop it from the interface list either way.
- */
-static void ieee80211_unlist_sdata(struct ieee80211_sub_if_data *sdata)
+static void ieee80211_uninit(struct net_device *dev)
 {
+	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
 	struct ieee80211_local *local = sdata->local;
 	struct ieee80211_sub_if_data *iter;
 
 	ASSERT_RTNL();
 
+	/*
+	 * The netdev can be unregistered without mac80211 doing it, e.g. by the
+	 * netdev core when cfg80211 couldn't move it out of a network namespace
+	 * that's being destroyed. If so, it's still listed and the wiphy mutex
+	 * isn't held yet.
+	 */
 	list_for_each_entry(iter, &local->interfaces, list) {
 		if (iter != sdata)
 			continue;
-		guard(mutex)(&local->iflist_mtx);
-		list_del_rcu(&sdata->list);
+		guard(wiphy)(local->hw.wiphy);
+		scoped_guard(mutex, &local->iflist_mtx)
+			list_del_rcu(&sdata->list);
+		ieee80211_teardown_sdata(sdata);
 		return;
 	}
-}
 
-static void ieee80211_uninit(struct net_device *dev)
-{
-	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
-
-	ieee80211_unlist_sdata(sdata);
 	ieee80211_teardown_sdata(sdata);
 }
 
@@ -993,7 +986,7 @@ static u16 ieee80211_monitor_select_queue(struct net_device *dev,
 	/* reset flags and info before parsing radiotap header */
 	memset(info, 0, sizeof(*info));
 
-	if (!ieee80211_parse_tx_radiotap(skb, dev, NULL))
+	if (!ieee80211_parse_tx_radiotap(skb, dev, NULL, false))
 		return 0; /* doesn't matter, frame will be dropped */
 
 	len_rthdr = ieee80211_get_radiotap_len(skb->data);
@@ -1259,6 +1252,7 @@ static void ieee80211_sdata_init(struct ieee80211_local *local,
 	 * MLD connection, we get a separate allocation for it.
 	 */
 	ieee80211_link_init(sdata, -1, &sdata->deflink, &sdata->vif.bss_conf);
+	ieee80211_link_attach(&sdata->deflink);
 }
 
 int ieee80211_add_virtual_monitor(struct ieee80211_local *local,
@@ -1713,11 +1707,11 @@ static void ieee80211_iface_process_skb(struct ieee80211_local *local,
 				break;
 
 			status = IEEE80211_SKB_RXCB(skb);
-			if (!status->link_valid)
+			if (status->link_id == IEEE80211_LINK_UNSPECIFIED)
 				link_sta = &sta->deflink;
 			else
-				link_sta = rcu_dereference_protected(sta->link[status->link_id],
-							lockdep_is_held(&local->hw.wiphy->mtx));
+				link_sta = wiphy_dereference(local->hw.wiphy,
+							     sta->link[status->link_id]);
 			if (link_sta)
 				ieee80211_ht_handle_chanwidth_notif(local, sdata, sta,
 								    link_sta, chanwidth,
@@ -2377,9 +2371,6 @@ int ieee80211_if_add(struct ieee80211_local *local, const char *name,
 	ieee80211_sdata_init(local, sdata);
 
 	ieee80211_init_frag_cache(&sdata->frags);
-
-	wiphy_delayed_work_init(&sdata->dec_tailroom_needed_wk,
-				ieee80211_delayed_tailroom_dec);
 
 	for (i = 0; i < NUM_NL80211_BANDS; i++) {
 		struct ieee80211_supported_band *sband;
