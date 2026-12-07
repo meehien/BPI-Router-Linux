@@ -1736,6 +1736,13 @@ struct mtk_eth {
 		u8 wdma_hang_count;
 		u8 qdma_hang_count;
 		u8 adma_hang_count;
+		/* progress seen by the last check: the software index of
+		 * each RX ring and the QDMA TX free pointer; the branch of
+		 * the last hang found (for the message)
+		 */
+		u16 rx_idx[MTK_MAX_RX_RING_NUM];
+		u32 tx_free_ptr;
+		const char *hang_branch;
 		u8 tdma_rx_hang_count;
 		u8 tdma_tx_hang_count;
 		bool tdma_hung;
