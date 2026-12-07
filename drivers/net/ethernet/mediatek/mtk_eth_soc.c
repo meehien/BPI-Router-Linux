@@ -4330,9 +4330,12 @@ static int mtk_hwlro_rx_init(struct mtk_eth *eth)
 	/* switch priority comparison to packet count mode */
 	lro_ctrl_dw0 |= MTK_LRO_ALT_PKT_CNT_MODE;
 
-	/* enable L4 PSH flag check */
-	if (mtk_is_netsys_v3_or_greater(eth))
-		lro_ctrl_dw0 |= MTK_LRO_L4_CTRL_PSH_EN;
+	/* no L4 PSH flag check on NETSYS v3: with it, the engine closes the
+	 * aggregate at a PSH segment and hands that segment to a normal ring,
+	 * where it overtakes the aggregate (TCP sees reordering and sends
+	 * spurious retransmissions); the faults it would avoid are handled by
+	 * mtk_lro_hdr_check
+	 */
 
 	/* bandwidth threshold setting */
 	mtk_w32(eth, MTK_HW_LRO_BW_THRE, MTK_PDMA_LRO_CTRL_DW2(reg_map));
