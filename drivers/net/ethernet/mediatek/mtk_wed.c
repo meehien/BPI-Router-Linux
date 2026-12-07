@@ -913,6 +913,8 @@ mtk_wed_free_rx_buffer(struct mtk_wed_device *dev)
 	dev->wlan.release_rx_buf(dev);
 	dma_free_coherent(dev->hw->dev, dev->rx_buf_ring.size * sizeof(*desc),
 			  desc, dev->rx_buf_ring.desc_phys);
+	dev->rx_buf_ring.desc = NULL;
+	dev->rx_buf_ring.desc_phys = 0;
 
 	mtk_wed_hwrro_free_buffer(dev);
 }
