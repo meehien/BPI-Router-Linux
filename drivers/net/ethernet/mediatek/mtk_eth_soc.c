@@ -2781,6 +2781,36 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
 			if (metasize)
 				skb_metadata_set(skb, metasize);
 			skb_mark_for_recycle(skb);
+		} else if (pktlen <= READ_ONCE(eth->rx_copybreak)) {
+			/* A small frame is copied out so that its buffer can
+			 * stay in the ring without an allocation or a map of
+			 * the whole buffer. The skb's truesize then fits the
+			 * frame, as a jumbo ring buffer would charge ~10 KB to
+			 * a socket for a 60 byte frame. The frame starts
+			 * NET_IP_ALIGN bytes after NET_SKB_PAD: the buffer is
+			 * mapped at ip_align, and where that is 0 the engine
+			 * moves the frame by two bytes (MTK_RX_2B_OFFSET).
+			 */
+			dma_addr = trxd.rxd1;
+			if (MTK_HAS_CAPS(eth->soc->caps, MTK_36BIT_DMA))
+				dma_addr |= RX_DMA_GET_ADDR64(trxd.rxd2);
+
+			dma_sync_single_for_cpu(eth->dma_dev, dma_addr,
+						pktlen + NET_IP_ALIGN,
+						DMA_FROM_DEVICE);
+			skb = napi_alloc_skb(napi, pktlen);
+			if (likely(skb))
+				skb_put_data(skb,
+					     data + NET_SKB_PAD + NET_IP_ALIGN,
+					     pktlen);
+			dma_sync_single_for_device(eth->dma_dev, dma_addr,
+						   pktlen + NET_IP_ALIGN,
+						   DMA_FROM_DEVICE);
+			new_data = data;
+			if (unlikely(!skb)) {
+				netdev->stats.rx_dropped++;
+				goto skip_rx;
+			}
 		} else {
 			if (ring->frag_size <= PAGE_SIZE)
 				new_data = napi_alloc_frag(ring->frag_size);
@@ -6962,6 +6992,42 @@ static netdev_features_t mtk_features_check(struct sk_buff *skb,
 }
 #endif
 
+/* rx-copybreak belongs to the frame engine: its RX rings are shared by all
+ * MACs, so the value set on one port applies to all of them
+ */
+static int mtk_get_tunable(struct net_device *dev,
+			   const struct ethtool_tunable *tuna, void *data)
+{
+	struct mtk_mac *mac = netdev_priv(dev);
+
+	switch (tuna->id) {
+	case ETHTOOL_RX_COPYBREAK:
+		*(u32 *)data = READ_ONCE(mac->hw->rx_copybreak);
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static int mtk_set_tunable(struct net_device *dev,
+			   const struct ethtool_tunable *tuna,
+			   const void *data)
+{
+	struct mtk_mac *mac = netdev_priv(dev);
+	u32 val;
+
+	switch (tuna->id) {
+	case ETHTOOL_RX_COPYBREAK:
+		val = *(const u32 *)data;
+		if (val > MTK_RX_COPYBREAK_MAX)
+			return -EINVAL;
+		WRITE_ONCE(mac->hw->rx_copybreak, val);
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
 static const struct ethtool_ops mtk_ethtool_ops = {
 	.get_link_ksettings	= mtk_get_link_ksettings,
 	.set_link_ksettings	= mtk_set_link_ksettings,
@@ -6984,6 +7050,8 @@ static const struct ethtool_ops mtk_ethtool_ops = {
 	.get_rxfh_indir_size	= mtk_get_rxfh_indir_size,
 	.get_rxfh		= mtk_get_rxfh,
 	.set_rxfh		= mtk_set_rxfh,
+	.get_tunable		= mtk_get_tunable,
+	.set_tunable		= mtk_set_tunable,
 };
 
 static const struct net_device_ops mtk_netdev_ops = {
@@ -7403,6 +7471,7 @@ static int mtk_probe(struct platform_device *pdev)
 
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628))
 		eth->ip_align = NET_IP_ALIGN;
+	eth->rx_copybreak = MTK_RX_COPYBREAK_DEFAULT;
 
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_36BIT_DMA)) {
 		err = dma_set_mask(&pdev->dev, DMA_BIT_MASK(36));
