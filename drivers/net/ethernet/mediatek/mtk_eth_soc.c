@@ -55,6 +55,7 @@ static void mtk_lro_candidate(struct mtk_eth *eth, struct mtk_mac *mac,
 static void mtk_lro_auto_end(struct mtk_eth *eth, int idx,
 			     struct sk_buff *skb);
 static void mtk_lro_engine_ring(struct mtk_eth *eth, int n);
+static int mtk_lro_l3(struct sk_buff *skb, u16 *vid, int *nvid);
 
 /* A bulk flow: MTK_LRO_RUN frames with one PPE entry in one poll of a
  * normal ring. The frames of the flows that share a ring interleave, so
@@ -4666,6 +4667,7 @@ static void __mtk_lro_flow_arm(struct mtk_eth *eth, int n)
 {
 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
 	struct mtk_lro_flow *f = &eth->lro_flow[n - 1];
+	u32 dw0, dw1;
 	int i;
 
 	if (eth->lro_engine_on) {
@@ -4700,9 +4702,26 @@ static void __mtk_lro_flow_arm(struct mtk_eth *eth, int n)
 	}
 	mtk_w32(eth, (ntohs(f->sport) << 16) | ntohs(f->dport),
 		MTK_LRO_STP_DTP_CFG(reg_map, n));
-	/* IPv4, no VLAN ID to compare */
-	mtk_w32(eth, MTK_LRO_FRCP_IPV4_EN, MTK_LRO_CTRL_DW0_CFG(reg_map, n));
-	mtk_m32(eth, MTK_LRO_RING_VLAN_MASK, 0, MTK_LRO_CTRL_DW1_CFG(reg_map, n));
+	/* IPv4; behind an 802.1Q-tagged DSA conduit the VLAN IDs of the
+	 * flow's tags, each with its valid bit
+	 */
+	dw0 = MTK_LRO_FRCP_IPV4_EN;
+	dw1 = 0;
+	for (i = 0; i < f->nvid; i++)
+		dw1 |= MTK_LRO_RING_VLAN_VLD(i);
+	if (f->nvid > 0)
+		dw0 |= FIELD_PREP(MTK_LRO_RING_VID_L0, f->vid[0]);
+	if (f->nvid > 1)
+		dw0 |= FIELD_PREP(MTK_LRO_RING_VID_L1, f->vid[1]);
+	if (f->nvid > 2) {
+		dw0 |= FIELD_PREP(MTK_LRO_RING_VID_L2_L, f->vid[2] & 0x3f);
+		dw1 |= FIELD_PREP(MTK_LRO_RING_VID_L2_H, f->vid[2] >> 6);
+	}
+	if (f->nvid > 3)
+		dw1 |= FIELD_PREP(MTK_LRO_RING_VID_L3, f->vid[3]);
+	mtk_w32(eth, dw0, MTK_LRO_CTRL_DW0_CFG(reg_map, n));
+	mtk_m32(eth, MTK_LRO_RING_VLAN_MASK, dw1,
+		MTK_LRO_CTRL_DW1_CFG(reg_map, n));
 	/* the last write arms the ring: VLD validates the flow, MYIP_VLD the
 	 * destination address (RINGn_CTRL_DW2 has a valid bit for each)
 	 */
@@ -4929,6 +4948,7 @@ static int mtk_lro_flow_add(struct net_device *dev,
 	f->sport = s->psrc;
 	f->dport = s->pdst;
 	f->mac = mac->id;
+	f->nvid = 0;	/* learned from the flow's frames (split check) */
 	f->used = true;
 	f->auto_sel = false;
 	if (mtk_hwlro_active(dev))
@@ -5031,21 +5051,22 @@ out:
 static void mtk_lro_candidate(struct mtk_eth *eth, struct mtk_mac *mac,
 			      int ring_no, struct sk_buff *skb)
 {
+	u16 vid[MTK_LRO_VLAN_DEPTH];
+	int i, n = 0, pref, off, nvid;
 	const struct tcphdr *th;
 	const struct iphdr *iph;
 	struct mtk_lro_flow *f;
-	int i, n = 0, pref;
 
-	if (skb->protocol != htons(ETH_P_IP) ||
-	    !pskb_may_pull(skb, sizeof(*iph)))
+	off = mtk_lro_l3(skb, vid, &nvid);
+	if (off < 0 || !pskb_may_pull(skb, off + sizeof(*iph)))
 		return;
-	iph = (const struct iphdr *)skb->data;
+	iph = (const struct iphdr *)(skb->data + off);
 	if (iph->ihl < 5 || iph->protocol != IPPROTO_TCP ||
 	    ip_is_fragment(iph) ||
-	    !pskb_may_pull(skb, iph->ihl * 4 + sizeof(*th)))
+	    !pskb_may_pull(skb, off + iph->ihl * 4 + sizeof(*th)))
 		return;
-	iph = (const struct iphdr *)skb->data;
-	th = (const struct tcphdr *)(skb->data + iph->ihl * 4);
+	iph = (const struct iphdr *)(skb->data + off);
+	th = (const struct tcphdr *)((const u8 *)iph + iph->ihl * 4);
 	if (th->syn || th->fin || th->rst)
 		return;
 	/* a run of pure ACKs (the return direction of a bulk send) has
@@ -5119,6 +5140,8 @@ static void mtk_lro_candidate(struct mtk_eth *eth, struct mtk_mac *mac,
 	f->sport = th->source;
 	f->dport = th->dest;
 	f->mac = mac->id;
+	memcpy(f->vid, vid, sizeof(f->vid));
+	f->nvid = nvid;
 	f->used = true;
 	f->auto_sel = true;
 	__mtk_lro_flow_arm(eth, n);
@@ -5135,17 +5158,19 @@ static void mtk_lro_auto_end(struct mtk_eth *eth, int idx,
 {
 	const struct tcphdr *th;
 	const struct iphdr *iph;
+	int off;
 
-	if (idx < 0 || idx >= 4 || !eth->lro_flow[idx].auto_sel ||
-	    skb->protocol != htons(ETH_P_IP) ||
-	    !pskb_may_pull(skb, sizeof(*iph)))
+	if (idx < 0 || idx >= 4 || !eth->lro_flow[idx].auto_sel)
 		return;
-	iph = (const struct iphdr *)skb->data;
+	off = mtk_lro_l3(skb, NULL, NULL);
+	if (off < 0 || !pskb_may_pull(skb, off + sizeof(*iph)))
+		return;
+	iph = (const struct iphdr *)(skb->data + off);
 	if (iph->ihl < 5 || iph->protocol != IPPROTO_TCP ||
-	    !pskb_may_pull(skb, iph->ihl * 4 + sizeof(*th)))
+	    !pskb_may_pull(skb, off + iph->ihl * 4 + sizeof(*th)))
 		return;
-	th = (const struct tcphdr *)(skb->data +
-				     ((const struct iphdr *)skb->data)->ihl * 4);
+	iph = (const struct iphdr *)(skb->data + off);
+	th = (const struct tcphdr *)((const u8 *)iph + iph->ihl * 4);
 	if (!th->fin && !th->rst && !th->syn)
 		return;
 	spin_lock_bh(&eth->lro_lock);
@@ -5167,27 +5192,70 @@ static void mtk_lro_auto_end(struct mtk_eth *eth, int idx,
  *   it again (mtk_lro_flow_pause).
  * Returns false for a frame to drop.
  */
+/* Where the IPv4 header of an LRO-ring or candidate frame starts behind
+ * skb->data: 0 for plain IPv4. On a DSA conduit whose tagger puts an 802.1Q
+ * tag on the frames (tag_8021q, e.g. mxl862xx-8021q) eth_type_trans() gives
+ * ETH_P_XDSA and leaves the tags at skb->data: the switch's tag, and the
+ * bridge VLAN's tag behind it when the port is a VLAN member. Up to
+ * MTK_LRO_VLAN_DEPTH 802.1Q/802.1ad tags are skipped, their VLAN IDs go to
+ * vid[] (outermost first) and their number to *nvid. -1: none of these.
+ */
+static int mtk_lro_l3(struct sk_buff *skb, u16 *vid, int *nvid)
+{
+	const struct vlan_hdr *vh;
+	int off = 0, n = 0;
+	__be16 proto;
+
+	if (nvid)
+		*nvid = 0;
+	if (skb->protocol == htons(ETH_P_IP))
+		return 0;
+	if (skb->protocol != htons(ETH_P_XDSA) ||
+	    !skb_mac_header_was_set(skb))
+		return -1;
+	proto = eth_hdr(skb)->h_proto;
+	while (proto == htons(ETH_P_8021Q) || proto == htons(ETH_P_8021AD)) {
+		if (n == MTK_LRO_VLAN_DEPTH ||
+		    !pskb_may_pull(skb, off + VLAN_HLEN))
+			return -1;
+		vh = (const struct vlan_hdr *)(skb->data + off);
+		if (vid)
+			vid[n] = ntohs(vh->h_vlan_TCI) & VLAN_VID_MASK;
+		proto = vh->h_vlan_encapsulated_proto;
+		off += VLAN_HLEN;
+		n++;
+	}
+	if (!n || proto != htons(ETH_P_IP))
+		return -1;
+	if (nvid)
+		*nvid = n;
+	return off;
+}
+
 static bool mtk_lro_hdr_check(struct mtk_eth *eth, int idx,
 			      struct sk_buff *skb, u32 rxd6)
 {
 	u32 agg = FIELD_GET(RX_DMA_GET_AGG_CNT_V2, rxd6);
+	unsigned int tot, len;
 	const struct tcphdr *th;
 	struct iphdr *iph;
-	unsigned int tot;
+	int off;
 
-	if (idx < 0 || idx >= 4 || skb->protocol != htons(ETH_P_IP) ||
-	    !pskb_may_pull(skb, sizeof(*iph)))
+	off = mtk_lro_l3(skb, NULL, NULL);
+	if (idx < 0 || idx >= 4 || off < 0 ||
+	    !pskb_may_pull(skb, off + sizeof(*iph)))
 		return true;
-	iph = (struct iphdr *)skb->data;
+	iph = (struct iphdr *)(skb->data + off);
 	tot = ntohs(iph->tot_len);
-	if (likely(tot == skb->len) ||
-	    (tot < skb->len && skb->len + ETH_HLEN <= ETH_ZLEN))
+	len = skb->len - off;
+	if (likely(tot == len) ||
+	    (tot < len && skb->len + ETH_HLEN <= ETH_ZLEN))
 		return true;	/* right, or padding of a minimum-size frame */
 
-	if (tot + 4 == skb->len && agg >= 2 && iph->ihl >= 5 &&
-	    pskb_may_pull(skb, iph->ihl * 4)) {
-		iph = (struct iphdr *)skb->data;
-		iph->tot_len = htons(skb->len);
+	if (tot + 4 == len && agg >= 2 && iph->ihl >= 5 &&
+	    pskb_may_pull(skb, off + iph->ihl * 4)) {
+		iph = (struct iphdr *)(skb->data + off);
+		iph->tot_len = htons(len);
 		iph->check = 0;
 		iph->check = ip_fast_csum((const u8 *)iph, iph->ihl);
 		eth->lro_fixed[idx]++;
@@ -5196,9 +5264,9 @@ static bool mtk_lro_hdr_check(struct mtk_eth *eth, int idx,
 
 	eth->lro_dropped[idx]++;
 	if (iph->ihl >= 5 && iph->protocol == IPPROTO_TCP &&
-	    pskb_may_pull(skb, iph->ihl * 4 + sizeof(*th))) {
-		iph = (struct iphdr *)skb->data;
-		th = (const struct tcphdr *)(skb->data + iph->ihl * 4);
+	    pskb_may_pull(skb, off + iph->ihl * 4 + sizeof(*th))) {
+		iph = (struct iphdr *)(skb->data + off);
+		th = (const struct tcphdr *)((const u8 *)iph + iph->ihl * 4);
 		mtk_lro_flow_pause(eth, idx + 1, iph, th);
 	} else {
 		mtk_lro_flow_pause(eth, idx + 1, NULL, NULL);
@@ -5216,6 +5284,7 @@ static void mtk_lro_superframe(struct mtk_eth *eth, int idx,
 	const struct tcphdr *th;
 	const struct iphdr *iph;
 	unsigned int hlen;
+	int off;
 
 	if (idx < 0 || idx >= 4)
 		return;
@@ -5223,21 +5292,22 @@ static void mtk_lro_superframe(struct mtk_eth *eth, int idx,
 	eth->lro_segs[idx] += agg;
 	eth->lro_flow[idx].last = jiffies;
 
-	if (agg < 2 || skb->protocol != htons(ETH_P_IP) ||
-	    !pskb_may_pull(skb, sizeof(*iph)))
+	off = agg < 2 ? -1 : mtk_lro_l3(skb, NULL, NULL);
+	if (off < 0 || !pskb_may_pull(skb, off + sizeof(*iph)))
 		return;
-	iph = (const struct iphdr *)skb->data;
+	iph = (const struct iphdr *)(skb->data + off);
 	hlen = iph->ihl * 4;
 	if (iph->protocol != IPPROTO_TCP ||
-	    !pskb_may_pull(skb, hlen + sizeof(*th)))
+	    !pskb_may_pull(skb, off + hlen + sizeof(*th)))
 		return;
-	th = (const struct tcphdr *)(skb->data + hlen);
+	iph = (const struct iphdr *)(skb->data + off);
+	th = (const struct tcphdr *)((const u8 *)iph + hlen);
 	hlen += th->doff * 4;
-	if (skb->len <= hlen)
+	if (skb->len - off <= hlen)
 		return;
 
 	skb_shinfo(skb)->gso_type = SKB_GSO_TCPV4;
-	skb_shinfo(skb)->gso_size = DIV_ROUND_UP(skb->len - hlen, agg);
+	skb_shinfo(skb)->gso_size = DIV_ROUND_UP(skb->len - off - hlen, agg);
 	skb_shinfo(skb)->gso_segs = agg;
 }
 
@@ -5248,18 +5318,20 @@ static void mtk_lro_superframe(struct mtk_eth *eth, int idx,
  */
 static void mtk_lro_split_check(struct mtk_eth *eth, struct sk_buff *skb)
 {
+	u16 vid[MTK_LRO_VLAN_DEPTH];
 	const struct tcphdr *th;
 	const struct iphdr *iph;
-	int i;
+	int i, off, nvid;
 
-	if (skb->protocol != htons(ETH_P_IP) ||
-	    !pskb_may_pull(skb, sizeof(*iph)))
+	off = mtk_lro_l3(skb, vid, &nvid);
+	if (off < 0 || !pskb_may_pull(skb, off + sizeof(*iph)))
 		return;
-	iph = (const struct iphdr *)skb->data;
+	iph = (const struct iphdr *)(skb->data + off);
 	if (iph->protocol != IPPROTO_TCP ||
-	    !pskb_may_pull(skb, iph->ihl * 4 + sizeof(*th)))
+	    !pskb_may_pull(skb, off + iph->ihl * 4 + sizeof(*th)))
 		return;
-	th = (const struct tcphdr *)(skb->data + iph->ihl * 4);
+	iph = (const struct iphdr *)(skb->data + off);
+	th = (const struct tcphdr *)((const u8 *)iph + iph->ihl * 4);
 
 	for (i = 0; i < 4; i++) {
 		struct mtk_lro_flow *f = &eth->lro_flow[i];
@@ -5280,15 +5352,31 @@ static void mtk_lro_split_check(struct mtk_eth *eth, struct sk_buff *skb)
 			spin_unlock_bh(&eth->lro_lock);
 		} else if (f->armed) {
 			eth->lro_split++;
+			/* a rule's flow is tagged on a DSA conduit: give the
+			 * ring its VLAN ID so that it can match the frames
+			 */
+			if (nvid != f->nvid ||
+			    memcmp(vid, f->vid, nvid * sizeof(vid[0]))) {
+				spin_lock_bh(&eth->lro_lock);
+				if (f->armed) {
+					memcpy(f->vid, vid, sizeof(f->vid));
+					f->nvid = nvid;
+					__mtk_lro_flow_disarm(eth, i + 1);
+					__mtk_lro_flow_arm(eth, i + 1);
+				}
+				spin_unlock_bh(&eth->lro_lock);
+			}
 		} else if (!f->hold_set) {
 			mtk_lro_flow_arm(eth, i + 1);
 		} else {
 			u32 seq = ntohl(th->seq), end;
 
-			if (!pskb_may_pull(skb, iph->ihl * 4 + th->doff * 4))
+			if (!pskb_may_pull(skb, off + iph->ihl * 4 +
+					   th->doff * 4))
 				return;
-			iph = (const struct iphdr *)skb->data;
-			th = (const struct tcphdr *)(skb->data + iph->ihl * 4);
+			iph = (const struct iphdr *)(skb->data + off);
+			th = (const struct tcphdr *)((const u8 *)iph +
+						     iph->ihl * 4);
 			end = seq + ntohs(iph->tot_len) - iph->ihl * 4 -
 			      th->doff * 4;
 			if (!before(f->hold, seq) && before(f->hold, end))

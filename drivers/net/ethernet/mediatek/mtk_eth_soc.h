@@ -245,6 +245,17 @@
 #define MTK_LRO_CTRL_DW0_CFG(reg_map, x)	(MTK_LRO_CTRL_DW1_CFG(reg_map, x) - 0x4)
 #define MTK_LRO_FRCP_IPV4_EN		BIT(1)
 #define MTK_LRO_RING_VLAN_MASK		GENMASK(21, 0)
+/* forced_port ring: the VLAN IDs of up to four tags, outermost first (L0),
+ * in RINGn_CTRL_DW0 (L0, L1, low bits of L2) and RINGn_CTRL_DW1 (high bits
+ * of L2, L3), each with its valid bit in DW1 (VLAN_VLD_L3..L0, 21:18)
+ */
+#define MTK_LRO_VLAN_DEPTH		4
+#define MTK_LRO_RING_VID_L0		GENMASK(13, 2)
+#define MTK_LRO_RING_VID_L1		GENMASK(25, 14)
+#define MTK_LRO_RING_VID_L2_L		GENMASK(31, 26)
+#define MTK_LRO_RING_VID_L2_H		GENMASK(5, 0)
+#define MTK_LRO_RING_VID_L3		GENMASK(17, 6)
+#define MTK_LRO_RING_VLAN_VLD(i)	BIT(18 + (i))
 #define MTK_LRO_RING_RELINQUISH_V3(n)	BIT(23 + (n))
 
 #define MTK_CTRL_DW0_SDL_OFFSET	(3)
@@ -1735,6 +1746,11 @@ struct mtk_eth {
 		__be16		h_sport, h_dport;
 		/* lro-engine: the local address of this ring (0: none) */
 		__be32		edip;
+		/* VLAN IDs of the flow's tags on a DSA conduit, outermost
+		 * first; nvid 0: untagged
+		 */
+		u16		vid[MTK_LRO_VLAN_DEPTH];
+		u8		nvid;
 		/* chosen by the driver (lro-auto), not an ethtool rule;
 		 * last: jiffies of the last superframe; sf_mark: the
 		 * ring's superframe count at the last candidate event
