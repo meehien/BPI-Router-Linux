@@ -41,7 +41,10 @@
 #define MTK_MAX_RX_LENGTH_2K	2048
 #define MTK_MAX_RX_LENGTH_9K	9216
 /* Received frames up to this length are copied into a small skb, which
- * leaves their buffer in the ring (ethtool rx-copybreak)
+ * leaves their buffer in the ring (ethtool rx-copybreak). Until a value is
+ * set, a ring whose buffers take more than a page copies every frame that a
+ * 1500 byte MTU allows (MTK_RX_COPYBREAK_MAX) and other rings copy frames up
+ * to MTK_RX_COPYBREAK_DEFAULT.
  */
 #define MTK_RX_COPYBREAK_DEFAULT	256
 #define MTK_RX_COPYBREAK_MAX	MTK_MAX_RX_LENGTH
@@ -1796,6 +1799,7 @@ struct mtk_eth {
 
 	int				ip_align;
 	u32				rx_copybreak;
+	bool				rx_copybreak_set;
 
 	struct metadata_dst		*dsa_meta[MTK_MAX_DSA_PORTS];
 

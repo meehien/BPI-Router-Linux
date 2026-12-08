@@ -2437,6 +2437,21 @@ static void mtk_rx_put_buff(struct mtk_rx_ring *ring, void *data, bool napi)
 		skb_free_frag(data);
 }
 
+/* The copy limit of a ring. A frame copied out of a jumbo buffer costs a
+ * memcpy and the cache maintenance of its own bytes, while a new buffer
+ * costs an order-2 allocation and a cache clean of the whole buffer (9.2 KB)
+ * when it is mapped, so a jumbo ring copies every frame of up to
+ * MTK_RX_COPYBREAK_MAX bytes. Longer frames keep one buffer each.
+ */
+static u32 mtk_rx_copybreak(struct mtk_eth *eth, struct mtk_rx_ring *ring)
+{
+	if (READ_ONCE(eth->rx_copybreak_set))
+		return READ_ONCE(eth->rx_copybreak);
+
+	return ring->frag_size > PAGE_SIZE ? MTK_RX_COPYBREAK_MAX :
+					     MTK_RX_COPYBREAK_DEFAULT;
+}
+
 static int mtk_xdp_frame_map(struct mtk_eth *eth, struct net_device *dev,
 			     struct mtk_tx_dma_desc_info *txd_info,
 			     struct mtk_tx_dma *txd, struct mtk_tx_buf *tx_buf,
@@ -2831,7 +2846,7 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
 			if (metasize)
 				skb_metadata_set(skb, metasize);
 			skb_mark_for_recycle(skb);
-		} else if (pktlen <= READ_ONCE(eth->rx_copybreak)) {
+		} else if (pktlen <= mtk_rx_copybreak(eth, ring)) {
 			/* A small frame is copied out so that its buffer can
 			 * stay in the ring without an allocation or a map of
 			 * the whole buffer. The skb's truesize then fits the
@@ -8161,7 +8176,8 @@ static int mtk_get_tunable(struct net_device *dev,
 
 	switch (tuna->id) {
 	case ETHTOOL_RX_COPYBREAK:
-		*(u32 *)data = READ_ONCE(mac->hw->rx_copybreak);
+		*(u32 *)data = mtk_rx_copybreak(mac->hw,
+						&mac->hw->rx_ring[0]);
 		return 0;
 	default:
 		return -EOPNOTSUPP;
@@ -8181,6 +8197,7 @@ static int mtk_set_tunable(struct net_device *dev,
 		if (val > MTK_RX_COPYBREAK_MAX)
 			return -EINVAL;
 		WRITE_ONCE(mac->hw->rx_copybreak, val);
+		WRITE_ONCE(mac->hw->rx_copybreak_set, true);
 		return 0;
 	default:
 		return -EOPNOTSUPP;
