@@ -114,6 +114,35 @@ static inline int wg_cpumask_choose_online(int *stored_cpu, unsigned int id)
 	return cpu;
 }
 
+/* The receive path up to the decryption queue runs on the CPU that receives the
+ * peer's outer packets (one flow, so one CPU after RSS/RPS). Remember it, so
+ * that the serial transmit work for the peer can be kept off that CPU.
+ */
+static inline void wg_peer_note_rx_cpu(struct wg_peer *peer)
+{
+	int cpu = raw_smp_processor_id();
+
+	if (unlikely(READ_ONCE(peer->rx_cpu) != cpu))
+		WRITE_ONCE(peer->rx_cpu, cpu);
+}
+
+/* The CPU for the peer's serial transmit work: fixed per peer, but moved to
+ * the next online CPU when it is the one that receives the peer's packets, as
+ * both serial parts on one CPU limit the tunnel to what that CPU can do.
+ * The work item is never run twice at once, so moving it keeps the order.
+ */
+static inline int wg_peer_serial_cpu(struct wg_peer *peer)
+{
+	int cpu = wg_cpumask_choose_online(&peer->serial_work_cpu,
+					   peer->internal_id);
+
+	if (unlikely(cpu == READ_ONCE(peer->rx_cpu)) && num_online_cpus() > 1) {
+		cpu = cpumask_next_wrap(cpu, cpu_online_mask);
+		WRITE_ONCE(peer->serial_work_cpu, cpu);
+	}
+	return cpu;
+}
+
 /* This function is racy, in the sense that it's called while last_cpu is
  * unlocked, so it could return the same CPU twice. Adding locking or using
  * atomic sequence numbers is slower though, and the consequences of racing are
@@ -182,7 +211,7 @@ static inline void wg_queue_enqueue_per_peer_tx(struct sk_buff *skb, enum packet
 	struct wg_peer *peer = wg_peer_get(PACKET_PEER(skb));
 
 	atomic_set_release(&PACKET_CB(skb)->state, state);
-	queue_work_on(wg_cpumask_choose_online(&peer->serial_work_cpu, peer->internal_id),
+	queue_work_on(wg_peer_serial_cpu(peer),
 		      peer->device->packet_crypt_wq, &peer->transmit_packet_work);
 	wg_peer_put(peer);
 }

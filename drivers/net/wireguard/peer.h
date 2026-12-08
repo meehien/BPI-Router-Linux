@@ -39,6 +39,8 @@ struct wg_peer {
 	struct prev_queue tx_queue, rx_queue;
 	struct sk_buff_head staged_packet_queue;
 	int serial_work_cpu;
+	/* the CPU that last received a data packet from this peer */
+	int rx_cpu;
 	bool is_dead;
 	struct noise_keypairs keypairs;
 	struct endpoint endpoint;
