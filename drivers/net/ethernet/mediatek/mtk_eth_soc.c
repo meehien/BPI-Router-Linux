@@ -4416,8 +4416,16 @@ static int mtk_hwlro_rx_init(struct mtk_eth *eth)
 	ring_ctrl_dw2 |= MTK_RING_AGE_TIME_H;
 	ring_ctrl_dw1 |= MTK_RING_AGE_TIME_L;
 
-	/* set max AGG timer (unit: 20us) */
-	ring_ctrl_dw2 |= MTK_RING_MAX_AGG_TIME;
+	/* set max AGG timer (unit: 20us). Not on NETSYS v3: on MT7988A a
+	 * flush that meets a segment being merged leaves the header update of
+	 * that merge and its data in different buffers, so the frame comes up
+	 * with the IPv4 length of another aggregate, and with VLAN-tagged
+	 * frames the whole SoC stops. This timer closes busy aggregates every
+	 * 200 us with no regard to the merge path and caused most of them. The
+	 * age timer only closes an aggregate whose flow has gone quiet.
+	 */
+	if (!mtk_is_netsys_v3_or_greater(eth))
+		ring_ctrl_dw2 |= MTK_RING_MAX_AGG_TIME;
 
 	/* set max LRO AGG count */
 	ring_ctrl_dw2 |= MTK_RING_MAX_AGG_CNT_L;
@@ -4435,12 +4443,12 @@ static int mtk_hwlro_rx_init(struct mtk_eth *eth)
 	/* switch priority comparison to packet count mode */
 	lro_ctrl_dw0 |= MTK_LRO_ALT_PKT_CNT_MODE;
 
-	/* no L4 PSH flag check on NETSYS v3: with it, the engine closes the
-	 * aggregate at a PSH segment and hands that segment to a normal ring,
-	 * where it overtakes the aggregate (TCP sees reordering and sends
-	 * spurious retransmissions); the faults it would avoid are handled by
-	 * mtk_lro_hdr_check
+	/* L4 PSH flag check on NETSYS v3: a segment with PSH is not merged,
+	 * it closes the aggregate in step with the merge and goes to a normal
+	 * ring. Most aggregates then end there and not by the age timer.
 	 */
+	if (mtk_is_netsys_v3_or_greater(eth))
+		lro_ctrl_dw0 |= MTK_LRO_L4_CTRL_PSH_EN;
 
 	/* bandwidth threshold setting */
 	mtk_w32(eth, MTK_HW_LRO_BW_THRE, MTK_PDMA_LRO_CTRL_DW2(reg_map));
