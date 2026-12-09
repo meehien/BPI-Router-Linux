@@ -2160,7 +2160,7 @@ static void hw_lro_flows_show(struct seq_file *seq, struct mtk_eth *eth)
 		seq_printf(seq, "ring %d: %s %pI4:%u -> %pI4:%u, superframes %llu, segments %llu, length repaired %llu, dropped %llu\n",
 			   i + 4, !f->used ? "free" : f->auto_sel ?
 			   (f->armed ? "auto armed" : f->paused ? "auto paused" :
-			    "auto") :
+			    f->draining ? "auto draining" : "auto") :
 			   f->armed ? "armed" : f->paused ? "paused" : "stored",
 			   &f->sip, ntohs(f->sport), &f->dip, ntohs(f->dport),
 			   eth->lro_super[i], eth->lro_segs[i],
@@ -2169,10 +2169,11 @@ static void hw_lro_flows_show(struct seq_file *seq, struct mtk_eth *eth)
 	seq_printf(seq, "split (armed flow on a normal ring): %llu, not on the ring paired with its LRO ring: %llu, aggregate taken first: %llu, not in time: %llu\n",
 		   eth->lro_split, eth->lro_split_other, eth->lro_catch_up,
 		   eth->lro_catch_late);
-	seq_printf(seq, "lro-auto ports %d, lro-engine ports %d (rings %s): flows / addresses put on a ring %llu, refused (ECN-capable or not local) %llu, every ring busy %llu\n",
+	seq_printf(seq, "lro-auto ports %d, lro-engine ports %d (rings %s): flows / addresses put on a ring %llu, refused (ECN-capable or not local) %llu, every ring busy %llu, rings handed on %llu\n",
 		   eth->lro_auto, eth->lro_engine,
 		   eth->lro_engine_on ? "auto_learn" : "forced_port",
-		   eth->lro_auto_add, eth->lro_auto_skip, eth->lro_auto_full);
+		   eth->lro_auto_add, eth->lro_auto_skip, eth->lro_auto_full,
+		   eth->lro_auto_retire);
 	for (i = 0; eth->lro_engine_on && i < ARRAY_SIZE(eth->lro_flow); i++)
 		seq_printf(seq, "ring %d: engine %s, address %pI4\n", i + 4,
 			   eth->lro_flow[i].armed ? "armed" :

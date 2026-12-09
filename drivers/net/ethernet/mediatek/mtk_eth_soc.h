@@ -1242,10 +1242,11 @@ struct mtk_napi {
 	struct napi_struct	napi;
 	struct mtk_eth		*eth;
 	struct mtk_rx_ring	*rx_ring;
-	/* NETSYS v3: the LRO ring that shares this ring's interrupt line,
-	 * polled by this NAPI before rx_ring (mtk_napi_rx)
+	/* NETSYS v3: the LRO rings (bit k: ring 4 + k) paired with rx_ring,
+	 * which interrupt on its line and are polled by this NAPI after
+	 * rx_ring (mtk_napi_rx, mtk_lro_pair_set)
 	 */
-	struct mtk_rx_ring	*lro_ring;
+	u32			lro_set;
 	/* Net DIM RX samples, one writer per ring (see mtk_dim_rx_sample) */
 	u32			rx_events;
 	u32			rx_packets;
@@ -1783,8 +1784,13 @@ struct mtk_eth {
 		/* a wait in mtk_lro_catch_up timed out at rcv_end catch_end */
 		bool		catch_off;
 		u32		catch_end;
+		/* left the ring, which still delivers what it merged before
+		 * (__mtk_lro_flow_retire)
+		 */
+		bool		draining;
 		/* chosen by the driver (lro-auto), not an ethtool rule;
-		 * last: jiffies of the last superframe; sf_mark: the
+		 * last: jiffies of the last superframe or segment of the
+		 * flow (mtk_lro_ring_idle); sf_mark: the
 		 * ring's superframe count at the last candidate event
 		 */
 		bool		auto_sel;
@@ -1800,6 +1806,11 @@ struct mtk_eth {
 	 */
 	u64				lro_auto_add, lro_auto_skip;
 	u64				lro_auto_full;
+	/* rings handed on by the driver's flows (end, or quiet) */
+	u64				lro_auto_retire;
+	int				lro_draining;	/* rings draining */
+	/* the normal ring whose NAPI polls LRO ring k, -1 for none */
+	s8				lro_pair[4];
 	spinlock_t			lro_lock;	/* ring arm state */
 	int				lro_armed;
 	int				lro_paused;
