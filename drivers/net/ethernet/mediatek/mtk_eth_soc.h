@@ -1754,7 +1754,7 @@ struct mtk_eth {
 		__be16		h_sport, h_dport;
 		/* lro-engine: the local address of this ring (0: none) */
 		__be32		edip;
-		/* VLAN IDs of the flow's tags on a DSA conduit, outermost
+		/* VLAN IDs of the flow's 802.1Q/802.1ad tags, outermost
 		 * first; nvid 0: untagged
 		 */
 		u16		vid[MTK_LRO_VLAN_DEPTH];

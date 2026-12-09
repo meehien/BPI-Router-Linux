@@ -4763,8 +4763,8 @@ static void __mtk_lro_flow_arm(struct mtk_eth *eth, int n)
 	}
 	mtk_w32(eth, (ntohs(f->sport) << 16) | ntohs(f->dport),
 		MTK_LRO_STP_DTP_CFG(reg_map, n));
-	/* IPv4; behind an 802.1Q-tagged DSA conduit the VLAN IDs of the
-	 * flow's tags, each with its valid bit
+	/* IPv4; for a tagged flow the VLAN IDs of its tags, each with its
+	 * valid bit
 	 */
 	dw0 = MTK_LRO_FRCP_IPV4_EN;
 	dw1 = 0;
@@ -5254,12 +5254,15 @@ static void mtk_lro_auto_end(struct mtk_eth *eth, int idx,
  * Returns false for a frame to drop.
  */
 /* Where the IPv4 header of an LRO-ring or candidate frame starts behind
- * skb->data: 0 for plain IPv4. On a DSA conduit whose tagger puts an 802.1Q
- * tag on the frames (tag_8021q, e.g. mxl862xx-8021q) eth_type_trans() gives
- * ETH_P_XDSA and leaves the tags at skb->data: the switch's tag, and the
- * bridge VLAN's tag behind it when the port is a VLAN member. Up to
+ * skb->data: 0 for plain IPv4. A tagged frame keeps its tags at skb->data
+ * (no VLAN RX offload on these SoCs) and eth_type_trans() gives the tag's
+ * protocol, ETH_P_8021Q or ETH_P_8021AD, on any MAC: a VLAN on a plain port.
+ * On a DSA conduit whose tagger puts an 802.1Q tag on the frames (tag_8021q,
+ * e.g. mxl862xx-8021q) it gives ETH_P_XDSA: the switch's tag, and the bridge
+ * VLAN's tag behind it when the port is a VLAN member. Up to
  * MTK_LRO_VLAN_DEPTH 802.1Q/802.1ad tags are skipped, their VLAN IDs go to
- * vid[] (outermost first) and their number to *nvid. -1: none of these.
+ * vid[] (outermost first) and their number to *nvid. -1: none of these (a
+ * conduit of another tagger, as the MediaTek switch tag, among them).
  */
 static int mtk_lro_l3(struct sk_buff *skb, u16 *vid, int *nvid)
 {
@@ -5271,7 +5274,8 @@ static int mtk_lro_l3(struct sk_buff *skb, u16 *vid, int *nvid)
 		*nvid = 0;
 	if (skb->protocol == htons(ETH_P_IP))
 		return 0;
-	if (skb->protocol != htons(ETH_P_XDSA) ||
+	if ((skb->protocol != htons(ETH_P_XDSA) &&
+	     !eth_type_vlan(skb->protocol)) ||
 	    !skb_mac_header_was_set(skb))
 		return -1;
 	proto = eth_hdr(skb)->h_proto;
@@ -5413,8 +5417,9 @@ static void mtk_lro_split_check(struct mtk_eth *eth, struct sk_buff *skb)
 			spin_unlock_bh(&eth->lro_lock);
 		} else if (f->armed) {
 			eth->lro_split++;
-			/* a rule's flow is tagged on a DSA conduit: give the
-			 * ring its VLAN ID so that it can match the frames
+			/* a rule's flow is tagged (a VLAN, or a DSA conduit
+			 * with an 802.1Q tagger): give the ring its VLAN IDs
+			 * so that it can match the frames
 			 */
 			if (nvid != f->nvid ||
 			    memcmp(vid, f->vid, nvid * sizeof(vid[0]))) {
