@@ -2166,8 +2166,9 @@ static void hw_lro_flows_show(struct seq_file *seq, struct mtk_eth *eth)
 			   eth->lro_super[i], eth->lro_segs[i],
 			   eth->lro_fixed[i], eth->lro_dropped[i]);
 	}
-	seq_printf(seq, "split (armed flow on a normal ring): %llu\n",
-		   eth->lro_split);
+	seq_printf(seq, "split (armed flow on a normal ring): %llu, not on the ring paired with its LRO ring: %llu, aggregate taken first: %llu, not in time: %llu\n",
+		   eth->lro_split, eth->lro_split_other, eth->lro_catch_up,
+		   eth->lro_catch_late);
 	seq_printf(seq, "lro-auto ports %d, lro-engine ports %d (rings %s): flows / addresses put on a ring %llu, refused (ECN-capable or not local) %llu, every ring busy %llu\n",
 		   eth->lro_auto, eth->lro_engine,
 		   eth->lro_engine_on ? "auto_learn" : "forced_port",

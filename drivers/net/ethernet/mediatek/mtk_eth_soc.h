@@ -251,6 +251,18 @@
 #define MTK_LRO_STP_DTP_CFG(reg_map, x)	(MTK_LRO_DIP_DW0_CFG(reg_map, x) - 0x4)
 #define MTK_LRO_SIP_DW0_CFG(reg_map, x)	(MTK_LRO_DIP_DW0_CFG(reg_map, x) + 0x10)
 #define MTK_LRO_CTRL_DW0_CFG(reg_map, x)	(MTK_LRO_CTRL_DW1_CFG(reg_map, x) - 0x4)
+/* NETSYS v3 LRO2_RINGn_STS (n = 1..4): the aggregate a ring holds open */
+#define MTK_LRO_RING_STS(reg_map, n)	((reg_map)->pdma.lro_ctrl_dw0 + 0x28 + \
+					 4 * ((n) - 1))
+#define MTK_LRO_RING_STS_AGG_CNT_ZERO	BIT(8)
+/* how long mtk_lro_catch_up waits for an aggregate to be written */
+#define MTK_HW_LRO_CATCH_US		20
+/* bytes of an LRO buffer read for the sequence number: 2 bytes of the RX
+ * offset, the Ethernet header, 4 VLAN tags, a 60 byte IPv4 header and the
+ * first 8 bytes of TCP
+ */
+#define MTK_HW_LRO_PEEK_LEN		(NET_IP_ALIGN + ETH_HLEN + \
+					 MTK_LRO_VLAN_DEPTH * VLAN_HLEN + 60 + 8)
 #define MTK_LRO_FRCP_IPV4_EN		BIT(1)
 #define MTK_LRO_RING_VLAN_MASK		GENMASK(21, 0)
 /* forced_port ring: the VLAN IDs of up to four tags, outermost first (L0),
@@ -1230,6 +1242,10 @@ struct mtk_napi {
 	struct napi_struct	napi;
 	struct mtk_eth		*eth;
 	struct mtk_rx_ring	*rx_ring;
+	/* NETSYS v3: the LRO ring that shares this ring's interrupt line,
+	 * polled by this NAPI before rx_ring (mtk_napi_rx)
+	 */
+	struct mtk_rx_ring	*lro_ring;
 	/* Net DIM RX samples, one writer per ring (see mtk_dim_rx_sample) */
 	u32			rx_events;
 	u32			rx_packets;
@@ -1759,6 +1775,14 @@ struct mtk_eth {
 		 */
 		u16		vid[MTK_LRO_VLAN_DEPTH];
 		u8		nvid;
+		/* the sequence number after the last superframe the ring
+		 * delivered (mtk_lro_rcv_mark)
+		 */
+		u32		rcv_end;
+		bool		rcv_valid;
+		/* a wait in mtk_lro_catch_up timed out at rcv_end catch_end */
+		bool		catch_off;
+		u32		catch_end;
 		/* chosen by the driver (lro-auto), not an ethtool rule;
 		 * last: jiffies of the last superframe; sf_mark: the
 		 * ring's superframe count at the last candidate event
@@ -1782,6 +1806,12 @@ struct mtk_eth {
 	u64				lro_super[4];	/* superframes per ring */
 	u64				lro_segs[4];	/* segments in them */
 	u64				lro_split;	/* armed flow on a normal ring */
+	u64				lro_split_other; /* not on its pair */
+	/* segments that waited for the paired ring's aggregate, and those
+	 * that went up when it did not come within MTK_HW_LRO_CATCH_US
+	 */
+	u64				lro_catch_up;
+	u64				lro_catch_late;
 	u64				lro_fixed[4];	/* IPv4 length repaired */
 	u64				lro_dropped[4];	/* bad header, dropped */
 
