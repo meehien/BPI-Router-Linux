@@ -257,6 +257,11 @@
 #define MTK_LRO_RING_STS_AGG_CNT_ZERO	BIT(8)
 /* how long mtk_lro_catch_up waits for an aggregate to be written */
 #define MTK_HW_LRO_CATCH_US		20
+#define MTK_LRO_WHY_PASS		1
+#define MTK_LRO_WHY_IDLE		2
+#define MTK_LRO_WHY_PEEK		3
+#define MTK_LRO_WHY_IN_ORDER		4
+#define MTK_LRO_WHY_LATE		5
 /* bytes of an LRO buffer read for the sequence number: 2 bytes of the RX
  * offset, the Ethernet header, 4 VLAN tags, a 60 byte IPv4 header and the
  * first 8 bytes of TCP
@@ -1247,6 +1252,20 @@ struct mtk_napi {
 	 * rx_ring (mtk_napi_rx, mtk_lro_pair_set)
 	 */
 	u32			lro_set;
+	/* LRO rings (bit k) held at a gap of their flow in this poll
+	 * (mtk_lro_gap_ahead), and those whose next superframe goes up
+	 * without the check (mtk_lro_catch_up)
+	 */
+	u32			lro_gap;
+	u32			lro_pass;
+	/* a segment of the flow of LRO ring held_k, [held_seq, held_end),
+	 * kept for the next poll as the superframes before it did not fit
+	 * into the budget (mtk_lro_held_flush)
+	 */
+	struct sk_buff		*held_skb;
+	int			held_k;
+	u32			held_seq;
+	u32			held_end;
 	/* Net DIM RX samples, one writer per ring (see mtk_dim_rx_sample) */
 	u32			rx_events;
 	u32			rx_packets;
@@ -1781,7 +1800,26 @@ struct mtk_eth {
 		 */
 		u32		rcv_end;
 		bool		rcv_valid;
-		/* a wait in mtk_lro_catch_up timed out at rcv_end catch_end */
+		/* the sequence number after the last byte of the flow that
+		 * went up, from either ring (mtk_lro_deliv_mark)
+		 */
+		u32		deliv_end;
+		bool		deliv_valid;
+		/* the ring holds a superframe since gap_t (ns) for the
+		 * bytes before it, at deliv_end gap_end
+		 */
+		bool		gap_valid;
+		u32		gap_end;
+		u64		gap_t;
+		/* for the debug line of mtk_lro_deliv_mark: why the gap
+		 * check let the last superframe through (MTK_LRO_WHY_*), and
+		 * the sequence number it read
+		 */
+		u8		why;
+		u32		peek;
+		/* a wait in mtk_lro_catch_up timed out at deliv_end
+		 * catch_end
+		 */
 		bool		catch_off;
 		u32		catch_end;
 		/* left the ring, which still delivers what it merged before
@@ -1823,6 +1861,21 @@ struct mtk_eth {
 	 */
 	u64				lro_catch_up;
 	u64				lro_catch_late;
+	/* segments of a flow on an LRO ring that went up with bytes before
+	 * them missing, from the normal ring and from the LRO ring, and the
+	 * segments that could not wait for want of NAPI budget
+	 */
+	u64				lro_ooo_split;
+	u64				lro_ooo_lro;
+	u64				lro_catch_budget;
+	u64				lro_catch_held;	/* held for the next poll */
+	/* superframes held for the bytes before them, and those that went
+	 * up when the bytes did not come in time; segments whose missing
+	 * bytes were not next on the LRO ring
+	 */
+	u64				lro_gap_held;
+	u64				lro_gap_late;
+	u64				lro_gap_elsewhere;
 	u64				lro_fixed[4];	/* IPv4 length repaired */
 	u64				lro_dropped[4];	/* bad header, dropped */
 

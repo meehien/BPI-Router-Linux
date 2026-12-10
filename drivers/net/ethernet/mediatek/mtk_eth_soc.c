@@ -48,11 +48,16 @@ static void mtk_lro_flow_arm(struct mtk_eth *eth, int n);
 static void mtk_lro_superframe(struct mtk_eth *eth, int idx,
 			       struct sk_buff *skb, u32 rxd6);
 static bool mtk_lro_split_check(struct mtk_eth *eth, struct sk_buff *skb,
-				int ring_no, u32 *seq, int *lro);
+				int ring_no, u32 *seq, u32 *end, int *lro);
+static void mtk_lro_deliv_mark(struct mtk_eth *eth, int idx, u32 seq,
+			       u32 end, bool lro_ring);
 static void mtk_lro_drain_check(struct mtk_eth *eth, struct mtk_rx_ring *lro);
+static bool mtk_lro_gap_ahead(struct mtk_eth *eth, struct mtk_napi *rx_napi,
+			      struct mtk_rx_ring *lro);
 static void mtk_lro_pair_set(struct mtk_eth *eth);
 static int mtk_lro_catch_up(struct napi_struct *napi, struct mtk_eth *eth,
-			    struct mtk_rx_ring *lro, u32 limit, int budget);
+			    struct mtk_rx_ring *lro, u32 limit, int budget,
+			    bool *full);
 static int mtk_lro_peek_seq(struct mtk_eth *eth, struct mtk_rx_ring *lro,
 			    u32 *seq);
 static void mtk_lro_rcv_mark(struct mtk_eth *eth, int idx,
@@ -2767,7 +2772,7 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
 	u64 addr64 = 0;
 	u8 *data, *new_data;
 	struct mtk_rx_dma_v2 *rxd, trxd;
-	int done = 0, bytes = 0;
+	int done = 0, bytes = 0, ret = 0;
 	dma_addr_t dma_addr = DMA_MAPPING_ERROR;
 	struct mtk_lro_run lro_run[MTK_LRO_RUN_SLOTS] = {};
 	int ppe_idx = 0;
@@ -2786,11 +2791,29 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
 		dma_addr = DMA_MAPPING_ERROR;
 		struct net_device *netdev;
 		u32 hash, reason;
+		bool held = false;
 		int mac = 0;
 
 		idx = NEXT_DESP_IDX(ring->calc_idx, ring->dma_size);
 		rxd = ring->dma + RX_DESC_OFS(eth, idx);
 		data = ring->data[idx];
+
+		if (unlikely(eth->lro_armed || eth->lro_draining)) {
+			/* a superframe whose flow misses bytes before it
+			 * waits for them (mtk_lro_gap_ahead)
+			 */
+			if (IS_HW_LRO_RING(eth, ring->ring_no)) {
+				if (mtk_lro_gap_ahead(eth, rx_napi, ring))
+					break;
+			} else if (budget - done < 2 && budget > 1) {
+				/* a segment of a flow on an LRO ring may need
+				 * a frame of budget to wait for the ring
+				 * (mtk_lro_catch_up): poll again instead
+				 */
+				ret = budget;
+				break;
+			}
+		}
 
 		if (!mtk_rx_get_desc(eth, &trxd, rxd))
 			break;
@@ -3012,22 +3035,44 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
 				if (unlikely(eth->lro_auto))
 					mtk_lro_auto_end(eth, lro, skb);
 			} else {
-				u32 seq;
-
-				int k;
+				u32 seq, end;
+				int k = -1;
 
 				if (unlikely(eth->lro_armed || eth->lro_paused ||
 					     eth->lro_draining) &&
 				    mtk_lro_split_check(eth, skb, ring->ring_no,
-							&seq, &k) &&
-				    budget - done > 1) {
+							&seq, &end, &k)) {
 					struct mtk_rx_ring *lro_rx =
 						&eth->rx_ring[MTK_HW_LRO_RING(eth, k)];
 
-					done += mtk_lro_catch_up(napi, eth, lro_rx,
-								 seq,
-								 budget - done - 1);
+					bool full = false;
+
+					if (budget - done > 1) {
+						done += mtk_lro_catch_up(napi, eth,
+									 lro_rx, seq,
+									 budget - done - 1,
+									 &full);
+					} else {
+						eth->lro_catch_budget++;
+						full = true;
+					}
+					/* bytes before the segment are still
+					 * on the LRO ring and the budget is
+					 * spent: the segment waits for the
+					 * next poll (mtk_lro_held_flush)
+					 */
+					if (full &&
+					    READ_ONCE(eth->lro_flow[k].deliv_valid) &&
+					    after(seq,
+						  READ_ONCE(eth->lro_flow[k].deliv_end))) {
+						held = true;
+						rx_napi->held_k = k;
+						rx_napi->held_seq = seq;
+						rx_napi->held_end = end;
+					}
 				}
+				if (k >= 0 && !held)
+					mtk_lro_deliv_mark(eth, k, seq, end, false);
 				if (unlikely(eth->lro_auto || eth->lro_engine) &&
 				    hash != MTK_RXD5_FOE_ENTRY) {
 					struct mtk_mac *m = netdev_priv(netdev);
@@ -3048,7 +3093,13 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
 		}
 
 		skb_record_rx_queue(skb, 0);
-		napi_gro_receive(napi, skb);
+		if (unlikely(held)) {
+			rx_napi->held_skb = skb;
+			eth->lro_catch_held++;
+			ret = budget;
+		} else {
+			napi_gro_receive(napi, skb);
+		}
 
 skip_rx:
 		ring->data[idx] = new_data;
@@ -3069,6 +3120,8 @@ release_desc:
 
 		ring->calc_idx = idx;
 		done++;
+		if (unlikely(held))
+			break;
 	}
 
 rx_done:
@@ -3092,7 +3145,7 @@ rx_done:
 	if (xdp_flush)
 		xdp_do_flush();
 
-	return done;
+	return ret ?: done;
 }
 
 /* The sequence number of the superframe in the next descriptor of LRO ring
@@ -3133,6 +3186,98 @@ static int mtk_lro_peek_seq(struct mtk_eth *eth, struct mtk_rx_ring *lro,
 	return 1;
 }
 
+/* LRO ring lro, polled by rx_napi with its normal ring: the next superframe
+ * starts after the bytes its flow has delivered (deliv_end), so bytes of
+ * the flow before it are still missing. They are on the normal ring: the
+ * engine sent them there (PSH, out of sequence) before it closed this
+ * aggregate, but the NAPI took the LRO ring while their descriptor was not
+ * done yet. Hold the ring (true) so that mtk_napi_rx takes the normal ring
+ * first, for at most MTK_HW_LRO_CATCH_US per position of the flow: bytes
+ * lost on the way only come with TCP's retransmission, and the receiver must
+ * see the segments after them to ask for it. A superframe mtk_lro_catch_up
+ * takes is not held (lro_pass).
+ */
+static bool mtk_lro_gap_ahead(struct mtk_eth *eth, struct mtk_napi *rx_napi,
+			      struct mtk_rx_ring *lro)
+{
+	int k = lro->ring_no - MTK_HW_LRO_RING(eth, 0);
+	struct mtk_lro_flow *f;
+	u32 seq;
+	u64 now;
+	int r;
+
+	if (k < 0 || k >= MTK_HW_LRO_RING_NUM(eth) ||
+	    mtk_lro_pair(eth, k) != rx_napi->rx_ring->ring_no)
+		return false;
+	f = &eth->lro_flow[k];
+	f->why = MTK_LRO_WHY_PASS;
+	if (rx_napi->lro_pass & BIT(k)) {
+		rx_napi->lro_pass &= ~BIT(k);
+		return false;
+	}
+	f->why = MTK_LRO_WHY_IDLE;
+	if ((!f->armed && !f->draining) || !f->deliv_valid)
+		return false;
+	f->why = MTK_LRO_WHY_PEEK;
+	r = mtk_lro_peek_seq(eth, lro, &seq);
+	/* not done yet: stop here, as mtk_rx_get_desc() would, so that the
+	 * check and the delivery see the descriptor in the same state (it
+	 * could be done a moment later and go up unchecked)
+	 */
+	if (!r)
+		return true;
+	if (r < 0)
+		return false;
+	f->why = MTK_LRO_WHY_IN_ORDER;
+	f->peek = seq;
+	if (!after(seq, f->deliv_end))
+		return false;
+	f->why = MTK_LRO_WHY_LATE;
+	now = ktime_get_ns();
+	if (!f->gap_valid || f->gap_end != f->deliv_end) {
+		f->gap_valid = true;
+		f->gap_end = f->deliv_end;
+		f->gap_t = now;
+		eth->lro_gap_held++;
+	} else if (now - f->gap_t > MTK_HW_LRO_CATCH_US * NSEC_PER_USEC) {
+		f->gap_valid = false;
+		eth->lro_gap_late++;
+		return false;
+	}
+	rx_napi->lro_gap |= BIT(k);
+	return true;
+}
+
+/* A segment of a flow on an LRO ring that mtk_poll_rx held, as the
+ * superframes before it did not fit into the budget of that poll: before
+ * anything else of the NAPI, take them now and deliver the segment, or keep
+ * it when they do not fit again (the NAPI then polls again at once).
+ * Returns the frames delivered.
+ */
+static int mtk_lro_held_flush(struct napi_struct *napi, struct mtk_eth *eth,
+			      int budget)
+{
+	struct mtk_napi *rx_napi = container_of(napi, struct mtk_napi, napi);
+	struct sk_buff *skb = rx_napi->held_skb;
+	int k = rx_napi->held_k, done = 0;
+	struct mtk_lro_flow *f = &eth->lro_flow[k];
+	u32 seq = rx_napi->held_seq;
+	bool full = false;
+
+	if ((f->armed || f->draining) && READ_ONCE(f->deliv_valid) &&
+	    after(seq, READ_ONCE(f->deliv_end))) {
+		done = mtk_lro_catch_up(napi, eth,
+					&eth->rx_ring[MTK_HW_LRO_RING(eth, k)],
+					seq, budget - 1, &full);
+		if (full && after(seq, READ_ONCE(f->deliv_end)))
+			return done;
+	}
+	rx_napi->held_skb = NULL;
+	mtk_lro_deliv_mark(eth, k, seq, rx_napi->held_end, false);
+	napi_gro_receive(napi, skb);
+	return done;
+}
+
 /* A segment of the flow on the paired LRO ring, sequence number limit, came
  * in on the normal ring: the engine did not merge it (a PSH segment, or one
  * out of sequence) and closed the aggregate before it. Before the segment
@@ -3147,8 +3292,10 @@ static int mtk_lro_peek_seq(struct mtk_eth *eth, struct mtk_rx_ring *lro,
  * budget.
  */
 static int mtk_lro_catch_up(struct napi_struct *napi, struct mtk_eth *eth,
-			    struct mtk_rx_ring *lro, u32 limit, int budget)
+			    struct mtk_rx_ring *lro, u32 limit, int budget,
+			    bool *full)
 {
+	struct mtk_napi *rx_napi = container_of(napi, struct mtk_napi, napi);
 	struct mtk_lro_flow *f = &eth->lro_flow[lro->ring_no - 4];
 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
 	u32 drx_reg = lro->crx_idx_reg + reg_map->pdma.pdrx_ptr -
@@ -3159,20 +3306,34 @@ static int mtk_lro_catch_up(struct napi_struct *napi, struct mtk_eth *eth,
 	f->catch_off = false;
 	while (done < budget) {
 		r = mtk_lro_peek_seq(eth, lro, &seq);
-		if (r > 0 && !before(seq, limit))
-			break;		/* comes after the segment */
+		if (r > 0 && !before(seq, limit)) {
+			/* comes after the segment */
+			if (READ_ONCE(f->deliv_valid) &&
+			    after(limit, READ_ONCE(f->deliv_end)))
+				eth->lro_gap_elsewhere++;
+			break;
+		}
 		if (r) {
+			rx_napi->lro_pass |= BIT(lro->ring_no - 4);
 			n = mtk_poll_rx(napi, 1, eth, lro);
+			f->why = 0;
 			if (!n)
 				break;
 			done += n;
 			continue;
 		}
-		if (READ_ONCE(f->rcv_valid) &&
-		    !before(READ_ONCE(f->rcv_end), limit))
+		if (READ_ONCE(f->deliv_valid) &&
+		    !before(READ_ONCE(f->deliv_end), limit))
 			break;		/* all before it went up */
 		next = NEXT_DESP_IDX(lro->calc_idx, lro->dma_size);
-		if (mtk_r32(eth, drx_reg) == next) {
+		/* With the flow's position known, the bytes before the
+		 * segment are missing: an aggregate the engine has closed
+		 * but not yet written shows neither in the status nor in the
+		 * DMA index, so wait for its descriptor. Without it, an empty
+		 * engine means nothing is before the segment.
+		 */
+		if (!READ_ONCE(f->deliv_valid) &&
+		    mtk_r32(eth, drx_reg) == next) {
 			if (mtk_r32(eth, MTK_LRO_RING_STS(reg_map,
 							  lro->ring_no - 3)) &
 			    MTK_LRO_RING_STS_AGG_CNT_ZERO)
@@ -3188,6 +3349,9 @@ static int mtk_lro_catch_up(struct napi_struct *napi, struct mtk_eth *eth,
 			goto late;
 		eth->lro_catch_up++;
 	}
+	/* the budget ran out before the segment's turn came */
+	if (done >= budget)
+		*full = true;
 	return done;
 
 late:
@@ -3197,7 +3361,7 @@ late:
 	 */
 	eth->lro_catch_late++;
 	f->catch_off = true;
-	f->catch_end = READ_ONCE(f->rcv_end);
+	f->catch_end = READ_ONCE(f->deliv_end);
 	return done;
 }
 
@@ -3442,6 +3606,17 @@ static int mtk_napi_tx(struct napi_struct *napi, int budget)
 	return tx_done;
 }
 
+/* wait at most MTK_HW_LRO_CATCH_US for the next descriptor of ring */
+static void mtk_rx_ring_wait(struct mtk_eth *eth, struct mtk_rx_ring *ring)
+{
+	u32 next = NEXT_DESP_IDX(ring->calc_idx, ring->dma_size);
+	struct mtk_rx_dma_v2 *rxd = ring->dma + RX_DESC_OFS(eth, next);
+	u32 v;
+
+	read_poll_timeout_atomic(READ_ONCE, v, v & RX_DMA_DONE, 1,
+				 MTK_HW_LRO_CATCH_US, false, rxd->rxd2);
+}
+
 static int mtk_napi_rx(struct napi_struct *napi, int budget)
 {
 	struct mtk_napi *rx_napi = container_of(napi, struct mtk_napi, napi);
@@ -3467,7 +3642,14 @@ static int mtk_napi_rx(struct napi_struct *napi, int budget)
 
 	mtk_handle_status_irq(eth);
 
-	do {
+	/* a segment held by the previous poll goes first */
+	if (unlikely(rx_napi->held_skb)) {
+		rx_done_total = mtk_lro_held_flush(napi, eth, budget);
+		if (rx_napi->held_skb)
+			return budget;
+	}
+
+	for (;;) {
 		int rx_done;
 
 		mtk_w32(eth, done_int, reg_map->pdma.irq_status);
@@ -3496,7 +3678,21 @@ static int mtk_napi_rx(struct napi_struct *napi, int budget)
 		if (rx_done_total == budget)
 			return budget;
 
-	} while (mtk_r32(eth, reg_map->pdma.irq_status) & done_int);
+		/* An LRO ring stopped at a superframe whose flow misses bytes
+		 * before it (mtk_lro_gap_ahead): they come on the normal
+		 * ring, so take that again first, waiting for its next
+		 * descriptor when it had nothing. The ring holds the
+		 * superframe for a bounded time only.
+		 */
+		if (unlikely(rx_napi->lro_gap)) {
+			rx_napi->lro_gap = 0;
+			if (!rx_done)
+				mtk_rx_ring_wait(eth, ring);
+			continue;
+		}
+		if (!(mtk_r32(eth, reg_map->pdma.irq_status) & done_int))
+			break;
+	}
 
 	if (napi_complete_done(napi, rx_done_total))
 		mtk_rx_irq_enable(eth, done_int);
@@ -4982,6 +5178,7 @@ static void __mtk_lro_flow_arm(struct mtk_eth *eth, int n)
 	mtk_m32(eth, MTK_LRO_RING_VLAN_MASK, dw1,
 		MTK_LRO_CTRL_DW1_CFG(reg_map, n));
 	f->rcv_valid = false;
+	f->deliv_valid = false;
 	/* the last write arms the ring: VLD validates the flow, MYIP_VLD the
 	 * destination address (RINGn_CTRL_DW2 has a valid bit for each)
 	 */
@@ -5666,7 +5863,7 @@ static void mtk_lro_superframe(struct mtk_eth *eth, int idx,
  * the held sequence number (TCP's retransmission of the dropped data).
  */
 static bool mtk_lro_split_check(struct mtk_eth *eth, struct sk_buff *skb,
-				int ring_no, u32 *seq, int *lro)
+				int ring_no, u32 *seq, u32 *end, int *lro)
 {
 	u16 vid[MTK_LRO_VLAN_DEPTH];
 	const struct tcphdr *th;
@@ -5741,17 +5938,23 @@ static bool mtk_lro_split_check(struct mtk_eth *eth, struct sk_buff *skb,
 			if (!before(f->hold, seq) && before(f->hold, end))
 				mtk_lro_flow_arm(eth, i + 1);
 		}
-		/* the paired ring delivered the flow up to this segment
-		 * already: nothing of it can come after it
+		if ((!f->armed && !f->draining) ||
+		    ring_no != mtk_lro_pair(eth, i) ||
+		    ntohs(iph->tot_len) < iph->ihl * 4 + th->doff * 4)
+			return false;
+		/* The flow is delivered up to deliv_end, from both rings. A
+		 * segment that starts there has nothing missing before it;
+		 * one that starts after it has the bytes in between still on
+		 * the LRO ring (or lost on the way). Before the first
+		 * delivery nothing is known and the ring decides.
 		 */
 		*seq = ntohl(th->seq);
+		*end = *seq + ntohs(iph->tot_len) - iph->ihl * 4 - th->doff * 4;
 		*lro = i;
-		return (f->armed || f->draining) &&
-		       ring_no == mtk_lro_pair(eth, i) &&
-		       (!READ_ONCE(f->rcv_valid) ||
-			after(ntohl(th->seq), READ_ONCE(f->rcv_end))) &&
+		return (!READ_ONCE(f->deliv_valid) ||
+			after(*seq, READ_ONCE(f->deliv_end))) &&
 		       !(f->catch_off &&
-			 READ_ONCE(f->rcv_end) == f->catch_end);
+			 READ_ONCE(f->deliv_end) == f->catch_end);
 	}
 	return false;
 }
@@ -5781,6 +5984,38 @@ static void mtk_lro_rcv_mark(struct mtk_eth *eth, int idx,
 		return;
 	WRITE_ONCE(f->rcv_end, ntohl(th->seq) + ntohs(iph->tot_len) - hl);
 	WRITE_ONCE(f->rcv_valid, true);
+	mtk_lro_deliv_mark(eth, idx, ntohl(th->seq), f->rcv_end, true);
+}
+
+/* A segment or superframe [seq, end) of the flow of LRO ring idx goes up:
+ * count it when bytes before it have not (out of order), and move the
+ * flow's delivered position. Called by the NAPI that polls both rings.
+ */
+static void mtk_lro_deliv_mark(struct mtk_eth *eth, int idx, u32 seq,
+			       u32 end, bool lro_ring)
+{
+	struct mtk_lro_flow *f = &eth->lro_flow[idx];
+
+	if (f->deliv_valid && after(seq, f->deliv_end)) {
+		if (lro_ring)
+			eth->lro_ooo_lro++;
+		else
+			eth->lro_ooo_split++;
+		/* dynamic debug: one line per frame that went up out of
+		 * order, with what let it through (why: 1 mtk_lro_catch_up,
+		 * 2 flow not on the ring or position unknown, 3 descriptor
+		 * not readable, 4 in order when read (peek), 5 held too
+		 * long)
+		 */
+		dev_dbg(eth->dev,
+			"lro ring %d out of order: %s seq %u end %u delivered %u, why %u peek %u, gap %u at %u\n",
+			idx + 4, lro_ring ? "superframe" : "segment", seq, end,
+			f->deliv_end, lro_ring ? f->why : 0, f->peek,
+			f->gap_valid, f->gap_end);
+	}
+	if (!f->deliv_valid || after(end, f->deliv_end))
+		WRITE_ONCE(f->deliv_end, end);
+	WRITE_ONCE(f->deliv_valid, true);
 }
 
 static int mtk_hwlro_get_ip_cnt(struct mtk_mac *mac)
@@ -6899,6 +7134,14 @@ static void mtk_rings_stop(struct mtk_eth *eth)
 			mtk_rx_irq_disable(eth, MTK_RX_DONE_INT(eth, MTK_HW_LRO_RING(eth, i)));
 			napi_synchronize(&eth->rx_napi[MTK_HW_LRO_RING(eth, i)].napi);
 			napi_disable(&eth->rx_napi[MTK_HW_LRO_RING(eth, i)].napi);
+		}
+	}
+
+	/* a segment held for the next poll will not go up now */
+	for (i = 0; i < MTK_RX_NAPI_NUM; i++) {
+		if (eth->rx_napi[i].held_skb) {
+			dev_kfree_skb_any(eth->rx_napi[i].held_skb);
+			eth->rx_napi[i].held_skb = NULL;
 		}
 	}
 
