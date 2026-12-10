@@ -41,6 +41,12 @@ struct wg_peer {
 	int serial_work_cpu;
 	/* the CPU that last received a data packet from this peer */
 	int rx_cpu;
+	/* packets the receive queue may hold (wg_peer_rx_rate), and the packets
+	 * that went up since rx_rate_start (jiffies), both kept by the NAPI poll
+	 */
+	unsigned int rx_queue_limit;
+	unsigned int rx_delivered;
+	unsigned long rx_rate_start;
 	bool is_dead;
 	struct noise_keypairs keypairs;
 	struct endpoint endpoint;

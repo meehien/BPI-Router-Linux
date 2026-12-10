@@ -445,6 +445,37 @@ packet_processed:
 	dev_kfree_skb(skb);
 }
 
+/* The receive queue of a peer holds its packets from their arrival until they go
+ * up, decrypted and in order. It cannot hold the sender back: when it is full,
+ * a packet is dropped, and TCP takes the drop for congestion. So it is sized
+ * by time: as many packets as go up in WG_RX_QUEUE_MS at the rate measured over
+ * the last WG_RX_RATE_WINDOW, at least MAX_QUEUED_PACKETS and at most
+ * MAX_QUEUED_RX_PACKETS. The rate is that of the slowest part of the receive
+ * path whenever the queue is full, as then the poll is never short of work.
+ * The limit falls by an eighth per window at most, so that a pause in the
+ * traffic does not cut it to the minimum before the next burst.
+ */
+#define WG_RX_QUEUE_MS		20
+#define WG_RX_RATE_WINDOW	(HZ / 10)
+
+static void wg_peer_rx_rate(struct wg_peer *peer, int delivered)
+{
+	unsigned long elapsed = jiffies - peer->rx_rate_start;
+	unsigned int limit, decayed;
+	u64 n;
+
+	peer->rx_delivered += delivered;
+	if (elapsed < WG_RX_RATE_WINDOW)
+		return;
+	n = div64_ul((u64)peer->rx_delivered * HZ * WG_RX_QUEUE_MS,
+		     elapsed * MSEC_PER_SEC);
+	limit = clamp_t(u64, n, MAX_QUEUED_PACKETS, MAX_QUEUED_RX_PACKETS);
+	decayed = peer->rx_queue_limit - peer->rx_queue_limit / 8;
+	WRITE_ONCE(peer->rx_queue_limit, max(limit, decayed));
+	peer->rx_delivered = 0;
+	peer->rx_rate_start = jiffies;
+}
+
 int wg_packet_rx_poll(struct napi_struct *napi, int budget)
 {
 	struct wg_peer *peer = container_of(napi, struct wg_peer, napi);
@@ -494,6 +525,7 @@ next:
 			break;
 	}
 
+	wg_peer_rx_rate(peer, work_done);
 	if (work_done < budget)
 		napi_complete_done(napi, work_done);
 
@@ -535,13 +567,19 @@ static void wg_packet_consume_data(struct wg_device *wg, struct sk_buff *skb)
 
 	wg_peer_note_rx_cpu(peer);
 	ret = wg_queue_enqueue_per_device_and_peer(&wg->decrypt_queue, &peer->rx_queue, skb,
-						   wg->packet_crypt_wq, raw_smp_processor_id());
-	if (unlikely(ret == -EPIPE))
+						   wg->packet_crypt_wq, raw_smp_processor_id(),
+						   READ_ONCE(peer->rx_queue_limit));
+	if (unlikely(ret == -EPIPE)) {
+		/* the device's decryption ring is full: dropped in order */
+		DEV_STATS_INC(wg->dev, rx_dropped);
 		wg_queue_enqueue_per_peer_rx(skb, PACKET_STATE_DEAD);
+	}
 	if (likely(!ret || ret == -EPIPE)) {
 		rcu_read_unlock_bh();
 		return;
 	}
+	/* the peer's receive queue is full */
+	DEV_STATS_INC(wg->dev, rx_dropped);
 err:
 	wg_noise_keypair_put(PACKET_CB(skb)->keypair, false);
 err_keypair:

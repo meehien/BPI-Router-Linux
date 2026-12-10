@@ -175,7 +175,8 @@ static inline int wg_cpumask_next_online_skip(int *last_cpu, int skip)
 void wg_prev_queue_init(struct prev_queue *queue);
 
 /* Multi producer */
-bool wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *skb);
+bool wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *skb,
+			   unsigned int limit);
 
 /* Single consumer */
 struct sk_buff *wg_prev_queue_dequeue(struct prev_queue *queue);
@@ -197,7 +198,8 @@ static inline void wg_prev_queue_drop_peeked(struct prev_queue *queue)
 
 static inline int wg_queue_enqueue_per_device_and_peer(
 	struct crypt_queue *device_queue, struct prev_queue *peer_queue,
-	struct sk_buff *skb, struct workqueue_struct *wq, int skip_cpu)
+	struct sk_buff *skb, struct workqueue_struct *wq, int skip_cpu,
+	unsigned int limit)
 {
 	int cpu;
 
@@ -205,7 +207,7 @@ static inline int wg_queue_enqueue_per_device_and_peer(
 	/* We first queue this up for the peer ingestion, but the consumer
 	 * will wait for the state to change to CRYPTED or DEAD before.
 	 */
-	if (unlikely(!wg_prev_queue_enqueue(peer_queue, skb)))
+	if (unlikely(!wg_prev_queue_enqueue(peer_queue, skb, limit)))
 		return -ENOSPC;
 
 	/* Then we queue it up in the device queue, which consumes the

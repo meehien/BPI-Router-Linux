@@ -69,9 +69,10 @@ static void __wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *sk
 	WRITE_ONCE(NEXT(xchg_release(&queue->head, skb)), skb);
 }
 
-bool wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *skb)
+bool wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *skb,
+			   unsigned int limit)
 {
-	if (!atomic_add_unless(&queue->count, 1, MAX_QUEUED_PACKETS))
+	if (!atomic_add_unless(&queue->count, 1, limit))
 		return false;
 	__wg_prev_queue_enqueue(queue, skb);
 	return true;
