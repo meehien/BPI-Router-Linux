@@ -157,6 +157,21 @@ static inline int wg_cpumask_next_online(int *last_cpu)
 	return cpu;
 }
 
+/* As wg_cpumask_next_online, but passing over the CPU skip when another CPU is
+ * online. For the decryption, skip is the CPU that receives the peer's packets:
+ * it is busy with the serial part of the receive path in softirq, so the work
+ * queued on it runs late, and as the packets go up in their order, every packet
+ * behind it waits as well.
+ */
+static inline int wg_cpumask_next_online_skip(int *last_cpu, int skip)
+{
+	int cpu = wg_cpumask_next_online(last_cpu);
+
+	if (unlikely(cpu == skip) && num_online_cpus() > 1)
+		cpu = wg_cpumask_next_online(last_cpu);
+	return cpu;
+}
+
 void wg_prev_queue_init(struct prev_queue *queue);
 
 /* Multi producer */
@@ -182,7 +197,7 @@ static inline void wg_prev_queue_drop_peeked(struct prev_queue *queue)
 
 static inline int wg_queue_enqueue_per_device_and_peer(
 	struct crypt_queue *device_queue, struct prev_queue *peer_queue,
-	struct sk_buff *skb, struct workqueue_struct *wq)
+	struct sk_buff *skb, struct workqueue_struct *wq, int skip_cpu)
 {
 	int cpu;
 
@@ -196,7 +211,7 @@ static inline int wg_queue_enqueue_per_device_and_peer(
 	/* Then we queue it up in the device queue, which consumes the
 	 * packet as soon as it can.
 	 */
-	cpu = wg_cpumask_next_online(&device_queue->last_cpu);
+	cpu = wg_cpumask_next_online_skip(&device_queue->last_cpu, skip_cpu);
 	if (unlikely(ptr_ring_produce_bh(&device_queue->ring, skb)))
 		return -EPIPE;
 	queue_work_on(cpu, wq, &per_cpu_ptr(device_queue->worker, cpu)->work);
